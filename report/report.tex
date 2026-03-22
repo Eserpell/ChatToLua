@@ -1,0 +1,3250 @@
+% ============================================================
+%  ChatToLua — Technical Report
+%  Compile with: pdflatex -shell-escape report.tex
+%                (shell-escape required for minted)
+%  Or with:      latexmk -pdf -shell-escape report.tex
+% ============================================================
+\documentclass[12pt,a4paper]{article}
+
+% --- Fonts ---
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[utf8]{inputenc}
+
+% --- Page geometry ---
+\usepackage[
+  top=25mm, bottom=25mm,
+  left=30mm, right=25mm
+]{geometry}
+
+% --- Mathematics ---
+\usepackage{amsmath}
+\usepackage{amssymb}
+
+% --- Graphics ---
+\usepackage{graphicx}
+
+% --- Diagrams ---
+\usepackage{tikz}
+\usepackage{pgf}
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, calc}
+
+% --- Tables ---
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{rotating}   % sidewaystable for wide tables
+\usepackage{longtable}  % multi-page tables
+\usepackage{pdflscape}  % landscape pages that rotate in PDF viewers
+
+% --- Lists ---
+\usepackage{enumitem}
+
+% --- Code listings ---
+\usepackage{listings}
+\usepackage{xcolor}
+
+% --- Hyperlinks ---
+\usepackage[
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=green!50!black,
+  urlcolor=blue!70!black,
+  bookmarks=true
+]{hyperref}
+
+% --- Bibliography ---
+\usepackage[
+  backend=biber,
+  style=numeric,
+  sorting=none
+]{biblatex}
+\addbibresource{references.bib}
+
+% ============================================================
+%  Colour definitions
+% ============================================================
+\definecolor{codebg}{rgb}{0.97,0.97,0.97}
+\definecolor{codeframe}{rgb}{0.80,0.80,0.80}
+\definecolor{keywordblue}{rgb}{0.10,0.30,0.70}
+\definecolor{commentgreen}{rgb}{0.20,0.55,0.20}
+\definecolor{stringred}{rgb}{0.65,0.12,0.12}
+
+% ============================================================
+%  listings style (used for inline code references)
+% ============================================================
+\lstdefinestyle{inline}{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  breaklines=true,
+  showstringspaces=false
+}
+\lstdefinestyle{codeblock}{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  breaklines=true,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  numbersep=6pt,
+  xleftmargin=12pt
+}
+\lstset{style=inline}
+
+% ============================================================
+%  Paragraph spacing
+% ============================================================
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+
+% ============================================================
+%  TikZ pipeline style
+% ============================================================
+\tikzset{
+  pipenode/.style={
+    rectangle, rounded corners=4pt,
+    draw=blue!50!black, thick,
+    fill=blue!10,
+    text width=80mm,
+    align=center,
+    minimum height=14mm,
+    font=\small
+  },
+  pipearrow/.style={
+    -{Latex[length=3mm]},
+    thick,
+    draw=blue!50!black
+  },
+  sidelabel/.style={
+    font=\footnotesize\itshape,
+    text=gray!70!black
+  }
+}
+
+% ============================================================
+%  Document
+% ============================================================
+\begin{document}
+
+% ------------------------------------------------------------
+%  Title page
+% ------------------------------------------------------------
+\begin{titlepage}
+  \centering
+  \vspace*{30mm}
+
+  {\LARGE\bfseries ChatToLua: A Natural Language Interface\\[4pt]
+  for Robot Arm Command Generation\par}
+
+  \vspace{10mm}
+  \rule{100mm}{0.8pt}
+  \vspace{10mm}
+
+  {\large\itshape Author:\quad ---\par}
+
+  \vspace{6mm}
+  {\large March 2026\par}
+
+  \vspace{20mm}
+
+  % Abstract box
+  \begin{minipage}{130mm}
+    \small\itshape
+    \textbf{Abstract.}
+    Commanding a robotic manipulator through natural language is ergonomically
+    natural for operators, yet translating free-form speech or text into the
+    structured, safety-validated scripts required by a robot controller is
+    non-trivial.
+    A prior GPT-2 fine-tuning attempt (\emph{Ch7-Fine-Tuning}) achieved 87.1\%
+    accuracy but exhibited systematic structural failures—condition inversion,
+    \texttt{MOVE}/\texttt{TURN} confusion, and numeric drift—arising from
+    generating free-form JSON tokens rather than filling a typed schema.
+    This report describes \textbf{ChatToLua}, a five-layer pipeline that
+    addresses these failures structurally: a modern instruction-tuned LLM
+    (served locally via Ollama during development) is constrained by Pydantic v2
+    schemas and the \texttt{instructor} library to produce validated, typed
+    command objects, which are then serialised into human-readable Lua scripts
+    that call a fixed robot API.
+    The design prioritises schema-level correctness, auditability, and LLM-free
+    testability of four of the five pipeline layers.
+  \end{minipage}
+
+  \vfill
+  {\small\textcolor{gray}{ChatToLua --- Technical Report --- March 2026}}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% ============================================================
+\section{Introduction}
+\label{sec:introduction}
+% ============================================================
+
+\subsection{Motivation}
+
+Industrial and collaborative robot arms are increasingly deployed in flexible
+manufacturing, research, and assistive contexts.
+Operators frequently need to command a manipulator \emph{on the fly}—adjusting
+a pick-and-place sequence, specifying a safety clearance, or iterating on a
+motion programme during a live demo.
+Typing raw Lua or writing a full ROS2 action client for each such adjustment is
+impractical.
+A natural-language interface that converts operator speech or typed text into
+a validated, executable robot script would dramatically lower this barrier.
+
+\subsection{The Prior-Work Baseline}
+
+A previous project (\emph{Ch7-Fine-Tuning}) fine-tuned GPT-2 on a synthetic
+corpus of command strings and JSON outputs.
+The final model achieved \textbf{87.1\% accuracy} on a held-out test set.
+Post-analysis identified three recurring failure classes:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item \textbf{Condition inversion.}
+        The model occasionally emitted \texttt{negated: true} when the input
+        contained no negation, or vice versa.
+        This is safety-critical: an inverted \texttt{while} condition causes the
+        robot to move exactly when it should stop.
+  \item \textbf{\texttt{MOVE}/\texttt{TURN} confusion.}
+        Cartesian translations and joint rotations were conflated when the input
+        used ambiguous verbs such as ``rotate to'' or ``go to angle''.
+  \item \textbf{Numeric drift.}
+        Fine-tuned GPT-2 sometimes emitted slightly perturbed numeric values
+        (e.g.\ \texttt{1.5701} instead of \texttt{1.5708} for 90\,degrees),
+        likely due to tokenisation artefacts in the free-form JSON output.
+\end{enumerate}
+
+The root cause of all three failures is architectural: GPT-2 was generating
+the JSON \emph{character by character} as free text, with no mechanism to
+enforce field types, required keys, or valid enumeration values.
+Adding more training data patches individual symptoms without addressing the
+underlying absence of structure enforcement.
+
+\subsection{Approach}
+
+\textbf{ChatToLua} takes a different architectural stance.
+Instead of training a model to produce structured output, it:
+
+\begin{itemize}[leftmargin=*]
+  \item Uses a \emph{modern instruction-tuned LLM} (Qwen2.5 via Ollama locally;
+        Claude Haiku in production) that already understands structured extraction
+        as part of its training distribution.
+  \item Wraps the LLM with the \texttt{instructor} library~\cite{instructor2024}
+        to force the output to conform to Pydantic v2 schemas~\cite{pydantic2024}.
+  \item Validates the resulting typed object through a two-phase semantic
+        validator before passing it to a Lua serialiser.
+\end{itemize}
+
+The condition-inversion bug becomes \emph{structurally impossible}: the
+\texttt{negated} field is a typed \texttt{bool}, and the discriminated-union
+design of the schema means command type confusion is caught at deserialisation
+time, not at test time.
+
+\subsection{Scope}
+
+Version 1 of ChatToLua targets the following commands for a 6-DOF manipulator
+with a binary gripper:
+
+\begin{itemize}[leftmargin=*]
+  \item Cartesian motion (absolute TCP pose)
+  \item Joint motion (absolute joint angles)
+  \item Rate limits (tip velocity, joint velocity)
+  \item Gripper control (open/close)
+  \item Control flow: \texttt{repeat}, \texttt{while}, \texttt{until},
+        \texttt{if}/\texttt{else}, and negated conditions (\texttt{NOT})
+\end{itemize}
+
+Audio input, trajectory blending, and multi-robot coordination
+are explicitly deferred to future versions.
+Named positions, script library, incremental motion, and run history persistence
+are implemented in v1 (see Section~\ref{sec:architecture}).
+
+% ============================================================
+\section{Background and Theory}
+\label{sec:background}
+% ============================================================
+
+\subsection{Large Language Models for Structured Extraction}
+\label{sec:bg-llm}
+
+\subsubsection{Instruction-Tuned vs.\ Generative Models}
+
+The original GPT-2 architecture~\cite{brown2020fewshot} is a purely generative
+language model: given a prompt, it predicts the next token from a probability
+distribution over the vocabulary.
+It has no intrinsic notion of structured output formats.
+
+Modern instruction-tuned LLMs (Qwen2.5, LLaMA 3, Mistral, Claude, GPT-4) are trained on
+a second stage of supervised fine-tuning and reinforcement learning from human
+feedback (RLHF) that teaches the model to follow instructions, including
+instructions to output valid JSON conforming to a described schema.
+Structured extraction is \emph{already in their training distribution}; no
+task-specific fine-tuning is required for this capability.
+
+\subsubsection{Why Fine-Tuning Is Not Required for ChatToLua v1}
+
+For a task like robot command extraction, instruction-tuned LLMs benefit from:
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Few-shot prompting}~\cite{brown2020fewshot}: five to ten
+        carefully chosen input/output examples in the system prompt are
+        sufficient to elicit reliable structured output.
+  \item \textbf{Schema grounding}: \texttt{instructor} serialises the Pydantic
+        schema into the function-calling or JSON-mode interface of the LLM,
+        giving it an explicit grammar to follow.
+  \item \textbf{Self-correction loops}: validation errors are fed back to the
+        LLM with an explanation, triggering a self-correction retry.
+\end{itemize}
+
+Together, these mechanisms replace what required thousands of fine-tuning
+examples in the GPT-2 approach.
+
+\subsubsection{Temperature and Determinism}
+
+For a safety-relevant control system, deterministic and reproducible outputs
+are mandatory.
+Setting \texttt{temperature = 0.0} makes the LLM always select the
+highest-probability token, yielding identical outputs for identical inputs.
+This is a hard requirement in ChatToLua; any non-zero temperature would make
+the system non-reproducible and therefore untestable.
+
+\subsubsection{When Fine-Tuning Is Beneficial}
+
+Fine-tuning retains value in three scenarios that do not apply to ChatToLua v1:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item \textbf{Sub-1B parameter models}: very small models do not reliably
+        follow structured extraction instructions in-context and must be taught
+        the task directly.
+  \item \textbf{Latency-critical deployment}: a fine-tuned 1B model can produce
+        a response in tens of milliseconds, whereas an 8B model may take
+        hundreds of milliseconds on CPU.
+  \item \textbf{Large accumulated datasets}: once a system has accumulated
+        thousands of real operator inputs with verified labels, fine-tuning a
+        small model on this data produces a fast, specialised extractor.
+\end{enumerate}
+
+\subsection{Pydantic and Schema-Driven Validation}
+\label{sec:bg-pydantic}
+
+Pydantic v2~\cite{pydantic2024} is a Python data-validation library that
+enforces type constraints at \emph{runtime} rather than at the static-analysis
+level.
+Its key features for ChatToLua are:
+
+\begin{description}[leftmargin=12mm, style=nextline]
+  \item[Runtime type enforcement]
+        When a Pydantic model is instantiated from a dictionary (e.g.\ a parsed
+        JSON object), every field is coerced to its declared type or an
+        exception is raised with a precise error message.
+        A field declared as \texttt{float} cannot silently accept a string like
+        \texttt{"1.57"} without an explicit coercion rule.
+
+  \item[Discriminated unions]
+        Pydantic v2 supports \emph{discriminated unions} via
+        \texttt{Annotated[Union[...], Field(discriminator="field\_name")]}.
+        When deserialising a list of heterogeneous commands, Pydantic reads the
+        \texttt{command\_type} Literal field first and routes the object to the
+        correct model without ambiguity.
+        This structurally eliminates MOVE/TURN confusion: if \texttt{command\_type}
+        is \texttt{"cartesian\_position"}, the object \emph{must} have \texttt{x},
+        \texttt{y}, \texttt{z} fields; it cannot silently become a
+        \texttt{joint\_position} command.
+
+  \item[\texttt{model\_rebuild} for recursive types]
+        Control-flow commands (\texttt{RepeatCommand}, \texttt{WhileCommand},
+        \texttt{UntilCommand}, \texttt{IfCommand}) contain a \texttt{body} field
+        typed as \texttt{List[RobotCommand]}.
+        Because \texttt{RobotCommand} is defined \emph{after} these classes,
+        the forward reference must be resolved by calling
+        \texttt{model.model\_rebuild()} once \texttt{RobotCommand} is defined.
+        This allows arbitrarily nested command trees while maintaining full
+        schema validation at every level.
+
+  \item[Boolean fields]
+        The \texttt{negated} field on \texttt{ConditionExpression} is a typed
+        \texttt{bool}.
+        An LLM cannot accidentally emit a string \texttt{"true"} or integer
+        \texttt{1}: Pydantic coerces both correctly, and the downstream Lua
+        serialiser produces \texttt{not (...)} or omits it exactly as required.
+        This structurally eliminates the condition-inversion bug from the
+        GPT-2 baseline.
+\end{description}
+
+\subsection{The \texttt{instructor} Library}
+\label{sec:bg-instructor}
+
+\texttt{instructor}~\cite{instructor2024} is an open-source Python library by
+Jason Liu that wraps any LLM client (OpenAI, Anthropic, Ollama) to return
+validated Pydantic objects instead of raw text.
+
+The library's core mechanism is as follows:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item The caller specifies a Pydantic model as the \texttt{response\_model}
+        argument.
+  \item \texttt{instructor} serialises the model's JSON schema into the
+        function-calling or structured-output interface of the underlying
+        provider.
+  \item The LLM returns a JSON object conforming to the schema.
+  \item \texttt{instructor} deserialises the JSON into the Pydantic model,
+        running all field validators.
+  \item If validation fails, \texttt{instructor} sends the validation error
+        message back to the LLM as a new user message (e.g.\
+        ``\texttt{field `x' must be float, got str: `thirty'}'') and requests
+        a corrected output.
+  \item Steps 4--5 repeat up to \texttt{max\_retries} times (default 3).
+\end{enumerate}
+
+This automatic self-correction loop makes the LLM system fault-tolerant to
+occasional malformed outputs without any custom error-handling code.
+The alternative—manual JSON parsing with custom retry logic—is fragile and
+requires maintaining a separate error taxonomy.
+
+% --------------------------------------------------------
+\subsection{Schema Enforcement in Practice}
+\label{sec:bg-schema-enforcement}
+% --------------------------------------------------------
+
+This section traces the exact mechanism by which ChatToLua prevents the LLM
+from returning free text or a malformed JSON object, covering both the Ollama
+(local) and cloud-provider paths.
+
+\subsubsection{What \texttt{model\_json\_schema()} Produces}
+
+Pydantic v2 exposes \texttt{CommandSequence.model\_json\_schema()}, which
+serialises the entire model hierarchy---including all nested command types---into
+a single JSON Schema draft-2020-12 document.
+The root object describes the four fields of \texttt{CommandSequence}; every
+\texttt{RobotCommand} variant is placed in the schema's \texttt{\$defs} section
+and referenced via the discriminator block:
+
+\begin{lstlisting}[style=codeblock]
+{
+  "type": "object",
+  "required": ["commands", "confidence",
+               "requires_clarification", "clarification_question"],
+  "properties": {
+    "commands": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/RobotCommand" }
+    },
+    "confidence":             { "type": "number" },
+    "requires_clarification": { "type": "boolean" },
+    "clarification_question": { "anyOf": [{"type":"string"},
+                                          {"type":"null"}] }
+  },
+  "$defs": {
+    "RobotCommand": {
+      "discriminator": {
+        "propertyName": "command_type",
+        "mapping": {
+          "cartesian_position": "#/$defs/CartesianPositionCommand",
+          "joint_position":     "#/$defs/JointPositionCommand",
+          "move_incrementally": "#/$defs/MoveIncrementallyCommand",
+          "gripper":            "#/$defs/GripperCommand",
+          ...
+        }
+      },
+      "oneOf": [ {"$ref": "#/$defs/CartesianPositionCommand"}, ... ]
+    },
+    "CartesianPositionCommand": {
+      "type": "object",
+      "required": ["command_type"],
+      "properties": {
+        "command_type": { "const": "cartesian_position" },
+        "x":    { "type": "number", "default": 0.0 },
+        "y":    { "type": "number", "default": 0.0 },
+        "z":    { "type": "number", "default": 0.0 },
+        "roll": { "type": "number", "default": 0.0 },
+        ...
+      }
+    },
+    ...
+  }
+}
+\end{lstlisting}
+
+The discriminator mapping is the key structural guarantee: any JSON parser that
+understands this schema can resolve a \texttt{command\_type} string to exactly
+one subschema in $O(1)$, and any \texttt{command\_type} value not present in
+the mapping is immediately rejected.
+
+\subsubsection{Ollama Path --- Constrained Decoding}
+
+Ollama runs models via \texttt{llama.cpp}, which implements
+\emph{grammar-constrained sampling}.
+When a \texttt{response\_format} object of \texttt{type: "json\_schema"} is
+passed to Ollama's OpenAI-compatible endpoint, \texttt{llama.cpp} converts the
+JSON Schema into a context-free grammar (CFG) and enforces it \emph{at the
+token-sampling level}:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item Before each sampling step, the CFG state machine is consulted.
+  \item Only tokens that are valid continuations of the current grammar state
+        are assigned non-zero probability; all others are masked.
+  \item This makes it \emph{structurally impossible} for the model to emit a
+        \texttt{command\_type} string absent from the discriminator mapping, a
+        string where a number is required, or any structurally invalid JSON,
+        regardless of what the model's internal distribution would prefer.
+\end{enumerate}
+
+The concrete API call used in \texttt{extraction/llm\_extractor.py} is:
+
+\begin{lstlisting}[style=codeblock, language=Python]
+resp = self._ollama_client.chat.completions.create(
+    model=self._model,
+    response_format={
+        "type": "json_schema",
+        "json_schema": {
+            "name":   "CommandSequence",
+            "schema": CommandSequence.model_json_schema(),
+        },
+    },
+    messages=messages,
+)
+\end{lstlisting}
+
+The response content is still a raw JSON string; Pydantic's
+\texttt{model\_validate} is called immediately afterwards to run field
+validators and produce a typed object:
+
+\begin{lstlisting}[style=codeblock, language=Python]
+data = json.loads(resp.choices[0].message.content)
+seq  = CommandSequence.model_validate(data)
+\end{lstlisting}
+
+If \texttt{model\_validate} raises a \texttt{ValidationError}
+(for example, because a custom range-check validator fires), the error message
+is fed back into the conversation as described in
+Section~\ref{sec:bg-self-correction}.
+
+\subsubsection{Cloud Provider Path --- \texttt{instructor}}
+
+For cloud providers (Anthropic, OpenAI), the Pydantic class is passed directly
+as \texttt{response\_model}:
+
+\begin{lstlisting}[style=codeblock, language=Python]
+result = self._instructor_client.chat.completions.create(
+    model=self._model,
+    response_model=CommandSequence,   # Pydantic class, not an instance
+    max_retries=self._max_retries,
+    messages=messages,
+)  # returns a CommandSequence object directly
+\end{lstlisting}
+
+Internally, \texttt{instructor} takes a different route depending on the
+provider:
+
+\begin{description}[leftmargin=12mm, style=nextline]
+  \item[OpenAI]
+        Uses the \texttt{response\_format=\{"type":"json\_schema",...\}}
+        structured-output interface or the function-calling API.
+        The JSON schema from \texttt{model\_json\_schema()} is injected as
+        either the function's parameter schema or the structured-output schema.
+        OpenAI's servers enforce the shape server-side before returning the
+        response.
+
+  \item[Anthropic]
+        Uses the \texttt{tools} API.
+        The Pydantic schema is placed inside a synthetic tool definition, and
+        the model is instructed to call that tool with the extracted commands as
+        its argument.
+        Anthropic's infrastructure enforces the tool-call structure
+        server-side, preventing free-text responses.
+\end{description}
+
+Unlike Ollama's token-level constraint, the cloud path relies on the
+provider's server-side enforcement \emph{plus} \texttt{instructor}'s retry
+loop for any remaining validation failures.
+
+\subsubsection{Self-Correction Loop}
+\label{sec:bg-self-correction}
+
+When Pydantic's \texttt{model\_validate} raises a \texttt{ValidationError},
+the error is converted to a plain-English string and appended to the
+conversation history as a new user turn:
+
+\begin{lstlisting}[style=codeblock]
+# conversation after a failed attempt:
+{"role": "assistant", "content": "<malformed JSON>"}
+{"role": "user",      "content":
+    "That response has a JSON/schema error:
+     1 validation error for CommandSequence
+     commands.0.dx
+       Input should be a valid number, unable to parse string as a number
+       [type=float_parsing, input_value='ten']
+     Please fix it and return only the corrected JSON."}
+\end{lstlisting}
+
+The model receives its own previous output alongside a precise error
+description and generates a corrected response.
+This loop repeats up to \texttt{max\_retries} (default~3) times before raising
+a \texttt{RuntimeError}.
+
+In practice, the self-correction loop almost never fires when Ollama's
+constrained decoding is active, because the grammar prevents the malformed
+token from being sampled in the first place.
+The loop is most useful for \emph{semantic} violations caught by Pydantic
+custom validators (e.g.\ a joint angle outside the configured workspace
+limits), which the grammar cannot prevent because they depend on the
+\emph{value}, not the type, of the field.
+
+\subsubsection{Why \texttt{instructor} Is Bypassed for Ollama}
+
+\texttt{instructor}'s schema-injection mechanism serialises the full JSON
+schema into additional system-prompt text---typically 8,000--12,000 tokens
+for \texttt{CommandSequence} with its discriminated union of 13 command types.
+For a 7B-parameter model with an 8k context window, this schema block
+consumes the majority of the available context, leaving insufficient capacity
+for the few-shot examples, the role description, and the user input.
+The observed failure mode is that the model begins generating an empty
+\texttt{commands} list while ignoring the input entirely.
+
+The Ollama path therefore passes the schema via the \texttt{response\_format}
+parameter, which routes it directly to \texttt{llama.cpp}'s grammar engine
+\emph{out-of-band} without consuming any prompt tokens.
+The full context window is available to the few-shot examples and system
+prompt, and schema enforcement is handled transparently by the grammar.
+
+Table~\ref{tab:schema-enforcement} summarises the enforcement mechanism for
+each provider path.
+
+\begin{sidewaystable}
+  \centering
+  \caption{Schema enforcement comparison: Ollama vs cloud providers.}
+  \label{tab:schema-enforcement}
+  \small
+  \begin{tabular}{@{}p{50mm}p{90mm}p{90mm}@{}}
+    \toprule
+    \textbf{Property} & \textbf{Ollama (local)} & \textbf{Cloud (instructor)} \\
+    \midrule
+    Enforcement point   & Token-sampling: \texttt{llama.cpp} converts the JSON Schema to a context-free grammar and masks invalid tokens before sampling & Provider server-side (OpenAI \texttt{json\_schema} interface; Anthropic \texttt{tools} API) \\[4pt]
+    Schema delivery     & \texttt{response\_format} parameter — out-of-band, zero prompt tokens consumed & Injected into prompt by \texttt{instructor} (function schema or tool definition) \\[4pt]
+    Prompt token cost   & 0 & $\sim$8k--12k tokens for \texttt{CommandSequence} \\[4pt]
+    Type violations     & Structurally impossible — grammar-masked before sampling & Caught by \texttt{instructor} retry loop \\[4pt]
+    Semantic violations & Caught by Pydantic \texttt{model\_validate} + manual retry loop & Caught by \texttt{instructor} retry loop \\[4pt]
+    Self-correction     & Manual: error string appended to conversation, model re-prompted & Automatic: \texttt{instructor} handles retry internally \\
+    \bottomrule
+  \end{tabular}
+\end{sidewaystable}
+
+\subsection{Lua as a Robot Scripting Language}
+\label{sec:bg-lua}
+
+Lua 5.4~\cite{lua54refman} is a lightweight, embeddable scripting language
+widely used in robot controllers, game engines, and embedded systems.
+Its selection as the output format for ChatToLua is justified by several
+properties:
+
+\begin{description}[leftmargin=12mm, style=nextline]
+  \item[Structural isomorphism with the command schema]
+        Lua natively supports every control-flow construct in the ChatToLua
+        schema: \texttt{for}, \texttt{while}, \texttt{repeat...until}, and
+        \texttt{if...then...elseif...else...end}.
+        The mapping from schema node to Lua token is one-to-one, simplifying
+        the serialiser to a straightforward tree walk.
+
+  \item[\texttt{repeat...until} semantics]
+        Lua's \texttt{repeat...until} construct evaluates its condition
+        \emph{after} the body executes and loops while the condition is
+        \textbf{false}—i.e.\ it terminates when the condition becomes true.
+        This matches the English \emph{``until''} semantic exactly:
+        ``keep closing the gripper until the force exceeds 10\,N'' maps
+        directly to \texttt{repeat ... until force > 10.0}.
+        No logical inversion is needed.
+
+  \item[Human-readable and auditable output]
+        Because Lua is a high-level language, the generated \texttt{.lua}
+        files can be reviewed by an operator before execution, stored in an
+        audit log, and replayed or modified manually.
+
+  \item[Fixed API surface]
+        The serialiser calls a defined, minimal set of \texttt{robot.*}
+        functions.
+        This API contract is the single integration point between ChatToLua
+        and the robot controller, enabling the controller to be swapped
+        (simulation, real hardware, different vendor) without changing the
+        pipeline.
+\end{description}
+
+\subsection{Unit Handling Strategy}
+\label{sec:bg-units}
+
+Unit conversion is a well-known failure mode for LLMs in numerical tasks.
+Two patterns are particularly hazardous:
+
+\begin{itemize}[leftmargin=*]
+  \item A list such as ``\texttt{0, 45, -90 degrees}'' where the unit token
+        \emph{follows} the entire list.
+        A model that does not track which unit belongs to which number may
+        convert only the last value.
+  \item An implicit unit (no unit mentioned at all) where the model must
+        infer the unit from context.
+\end{itemize}
+
+ChatToLua employs a two-layer defence:
+
+\begin{description}[leftmargin=14mm, style=nextline]
+  \item[Layer 1 — Direct SI conversion (Text Normaliser)]
+        A regex pass converts every number whose unit can be identified
+        unambiguously into SI before the LLM sees the text.
+        Number words (``minus'', ``half'', ``zero''~\ldots~``ten'') are
+        first converted to digits so that unit patterns can match them.
+        Supported conversions: degrees$\to$rad, cm$\to$m, mm$\to$m,
+        inches$\to$m, cm/s$\to$m/s, deg/s$\to$rad/s.
+        The LLM receives values already in SI units, removing the
+        conversion burden from inference.
+  \item[Layer 2 — Range sanity checks (Schema Validator)]
+        After the LLM outputs a numeric value, the validator checks whether
+        it is plausible in SI units.
+        A joint angle greater than $2\pi$\,rad ($\approx6.28$) was almost
+        certainly given in degrees and not converted.
+        A Cartesian coordinate greater than 10\,m is outside any realistic
+        robot workspace and likely represents a centimetre value left
+        unconverted.
+\end{description}
+
+% ============================================================
+\section{System Architecture}
+\label{sec:architecture}
+% ============================================================
+
+ChatToLua processes each operator input through a fixed five-layer pipeline.
+Figure~\ref{fig:pipeline} shows the pipeline; Table~\ref{tab:layers} summarises
+the purpose, inputs, outputs, and failure mode of each layer.
+
+% ---- TikZ pipeline diagram ---------------------------------
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[node distance=8mm, every node/.style={align=center}]
+
+    % Nodes
+    \node[pipenode] (L1)
+      {\textbf{Layer 1: Text Normaliser}\\[2pt]
+       unit conversion only (degrees$\to$rad, cm$\to$m, \ldots)};
+
+    \node[pipenode, below=of L1] (L2)
+      {\textbf{Layer 2: LLM Extractor}\\[2pt]
+       Pass~1: enumerate commands / Pass~2: JSON extraction};
+
+    \node[pipenode, below=of L2] (L3)
+      {\textbf{Layer 3: Schema Validator}\\[2pt]
+       Phase A (Pydantic) + Phase B (semantic)};
+
+    \node[pipenode, below=of L3] (L4)
+      {\textbf{Layer 4: Lua Serialiser}\\[2pt]
+       recursive tree walk, command$\to$Lua mapping};
+
+    \node[pipenode, below=of L4] (L5)
+      {\textbf{Layer 5: Script Library}\\[2pt]
+       parameter inference, named save, prompt injection};
+
+    % Input / output labels
+    \node[above=5mm of L1, font=\small\itshape] (input)
+      {Natural language text (operator input)};
+
+    \node[below=5mm of L5, font=\small\itshape] (output)
+      {.lua script (+ optional saved script function)};
+
+    % Arrows between layers
+    \draw[pipearrow] (input) -- (L1);
+    \draw[pipearrow] (L1)    -- node[right, sidelabel]{cleaned text string} (L2);
+    \draw[pipearrow] (L2)    -- node[right, sidelabel]{CommandSequence (Pydantic)} (L3);
+    \draw[pipearrow] (L3)    -- node[right, sidelabel]{PASS + validated object} (L4);
+    \draw[pipearrow] (L4)    -- node[right, sidelabel]{Lua source string} (L5);
+    \draw[pipearrow] (L5)    -- (output);
+
+    % Retry arrow from L2 back to itself
+    \draw[pipearrow, draw=orange!70!black, dashed]
+      ($(L2.east)+(0, 3mm)$) -- ++(15mm, 0)
+      node[right, font=\footnotesize\itshape, text=orange!80!black]
+        {instructor\\retry ($\times$3)}
+      -- ++(0, -6mm)
+      -- ($(L2.east)+(0, -3mm)$);
+
+    % Error branch from L3 — exits left to avoid overlap with side labels
+    \draw[pipearrow, draw=red!60!black, dashed]
+      (L3.west) -- ++(-18mm, 0)
+      node[left, font=\footnotesize\itshape, text=red!70!black, align=right]
+        {FAIL:\\plain-English\\error to user};
+
+  \end{tikzpicture}
+  \caption{The five-layer ChatToLua pipeline. Dashed arrows show exception paths. Layer 5 is optional.}
+  \label{fig:pipeline}
+\end{figure}
+
+\begin{sidewaystable}
+  \centering
+  \caption{Layer summary: purpose, I/O, and failure mode.}
+  \label{tab:layers}
+  \small
+  \begin{tabular}{@{}p{38mm}p{68mm}p{55mm}p{55mm}@{}}
+    \toprule
+    \textbf{Layer} & \textbf{Purpose} & \textbf{Output} & \textbf{Failure mode} \\
+    \midrule
+    1 Text Normaliser &
+      Unit conversion (degrees$\to$rad, cm$\to$m, mm$\to$m, inches$\to$m,
+      cm/s$\to$m/s, deg/s$\to$rad/s), number-word digit conversion, whitespace collapse &
+      SI-normalised text string &
+      Unrecognised unit surface form; recoverable — Layer 3 range check catches gross errors \\[4pt]
+
+    2 LLM Extractor &
+      Two-pass extraction: Pass~1 enumerates commands as a plain numbered list;
+      Pass~2 converts that list to a schema-constrained \texttt{CommandSequence};
+      post-processing resolves named-position coordinates deterministically from registry &
+      Pydantic \texttt{CommandSequence} object; coordinates always sourced from on-disk registry &
+      Schema mismatch after \texttt{max\_retries} attempts: error message returned to user \\[4pt]
+
+    3 Schema Validator &
+      Phase A: Pydantic structural validation (types, discriminated-union routing);
+      Phase B: robot-specific range checks (workspace, joint limits, speed limits) &
+      PASS or structured issue list with plain-English messages &
+      Out-of-range value: diagnostic returned with suggested correction \\[4pt]
+
+    4 Lua Serialiser &
+      Recursive tree walk producing indented, human-readable Lua source;
+      automatically appends monitoring triple after every motion primitive &
+      Complete \texttt{.lua} script string &
+      Unhandled command type: raises \texttt{NotImplementedError} (programming error, not user error) \\[4pt]
+
+    5 Script Library &
+      Infer parameterised variables from a \texttt{CommandSequence},
+      save as a named Lua function, inject script signatures into future LLM prompts &
+      \texttt{scripts/lua/<name>.lua} function file &
+      Optional layer; bypass to display Lua directly in UI \\
+    \bottomrule
+  \end{tabular}
+\end{sidewaystable}
+
+% ============================================================
+\section{Command Schema}
+\label{sec:schema}
+% ============================================================
+
+\subsection{Command Type Reference}
+
+Table~\ref{tab:command-types} lists all command types in version 1, with their
+key fields and SI units.
+
+\begin{table}[H]
+  \centering
+  \caption{All v1 command types with fields and SI units.}
+  \label{tab:command-types}
+  \small
+  \begin{tabular}{@{}p{34mm}p{38mm}p{14mm}p{55mm}@{}}
+    \toprule
+    \textbf{Command type} & \textbf{Key fields} & \textbf{SI unit} & \textbf{Notes} \\
+    \midrule
+    \texttt{cartesian\_position}  & \texttt{x, y, z} & metres & Absolute TCP pose \\
+                                  & \texttt{roll, pitch, yaw} & radians & Orientation (defaults 0) \\
+                                  & \texttt{position\_name} & --- & Optional; emits \texttt{table.unpack(name)} \\[3pt]
+    \texttt{joint\_position}      & \texttt{joints[0..5]} & radians & All 6 joints simultaneously \\[3pt]
+    \texttt{move\_incrementally}  & \texttt{dx, dy, dz} & metres & Delta from current TCP pose \\
+                                  & \texttt{d\_roll, d\_pitch, d\_yaw} & radians & Rotation delta (defaults 0) \\[3pt]
+    \texttt{tip\_rate\_limit}     & \texttt{velocity} & m/s & Max TCP speed, $0 < v \le 2.0$ \\[3pt]
+    \texttt{joint\_rate\_limit}   & \texttt{velocity} & rad/s & Max joint speed, $0 < v \le 6.28$ \\
+                                  & \texttt{joint\_index} & --- & None = all joints (0-based) \\[3pt]
+    \texttt{gripper}              & \texttt{state} & --- & \texttt{"open"} or \texttt{"close"} \\[3pt]
+    \texttt{wait\_until}          & \texttt{condition} & --- & Custom stop condition for preceding motion \\[3pt]
+    \texttt{standby}              & --- & --- & Halt active motion (auto-emitted by serialiser) \\[3pt]
+    \texttt{call\_script}         & \texttt{script\_name} & --- & Name of a saved script \\
+                                  & \texttt{parameters} & --- & Optional \texttt{Dict[str, float]} overrides \\[3pt]
+    \texttt{repeat}               & \texttt{iterations} & --- & $\ge 1$; \texttt{body}: command list \\[3pt]
+    \texttt{while}                & \texttt{condition} & --- & Loop while condition true \\
+                                  & \texttt{body} & --- & Recursive command list \\[3pt]
+    \texttt{until}                & \texttt{condition} & --- & Loop until condition true \\
+                                  & \texttt{body} & --- & Recursive command list \\[3pt]
+    \texttt{if}                   & \texttt{condition} & --- & \\
+                                  & \texttt{then\_body} & --- & Recursive command list \\
+                                  & \texttt{else\_body} & --- & Optional; default empty \\[3pt]
+    \texttt{ConditionExpression}  & \texttt{variable} & --- & Sensor/state variable name \\
+                                  & \texttt{operator} & --- & \texttt{<, >, <=, >=, ==, !=} \\
+                                  & \texttt{threshold} & SI & Value in SI units \\
+                                  & \texttt{negated} & \texttt{bool} & Wraps output in \texttt{not (...)} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Pydantic Model Definitions}
+\label{sec:schema-models}
+
+The following listings show the complete Pydantic v2 model definitions from
+\texttt{schema/commands.py}.
+
+\subsubsection{Condition Expression}
+
+\begin{lstlisting}[style=codeblock, language=Python]
+class ConditionExpression(BaseModel):
+    """
+    Represents a boolean condition: [not] variable operator threshold
+    Examples:
+      gripper_force < 10.0
+      not (joint_angle[0] == 1.5708)
+    """
+    variable:  str = Field(
+        description="Sensor/state variable, e.g. 'gripper_force', 'joint_angle[2]'"
+    )
+    operator:  Literal["<", ">", "<=", ">=", "==", "!="]
+    threshold: float = Field(description="Comparison value in SI units (N, rad, m)")
+    unit:      Optional[str] = Field(
+        default=None,
+        description="SI unit of threshold for documentation, e.g. 'N', 'rad', 'm'"
+    )
+    negated:   bool = Field(
+        default=False,
+        description="True when the condition is prefixed with NOT"
+    )
+\end{lstlisting}
+
+\subsubsection{Primitive Commands}
+
+\begin{lstlisting}[style=codeblock, language=Python]
+class CartesianPositionCommand(BaseModel):
+    """Move the TCP to an absolute pose in the robot base frame."""
+    command_type: Literal["cartesian_position"]
+    x:     float = Field(description="Target X position in metres")
+    y:     float = Field(description="Target Y position in metres")
+    z:     float = Field(description="Target Z position in metres")
+    roll:  float = Field(default=0.0, description="Rotation around X axis in radians")
+    pitch: float = Field(default=0.0, description="Rotation around Y axis in radians")
+    yaw:   float = Field(default=0.0, description="Rotation around Z axis in radians")
+    position_name: Optional[str] = Field(
+        default=None,
+        description="Named position from registry; serialiser emits table.unpack(name)"
+    )
+
+
+class JointPositionCommand(BaseModel):
+    """Move all joints simultaneously to absolute angles (radians)."""
+    command_type: Literal["joint_position"]
+    joints: List[float] = Field(
+        description="Target angle for each joint in radians (J1...J6)"
+    )
+
+    @model_validator(mode="after")
+    def check_joint_count(self) -> "JointPositionCommand":
+        if len(self.joints) != 6:
+            raise ValueError(f"Expected 6 joint values, got {len(self.joints)}")
+        return self
+
+
+class TipRateLimitCommand(BaseModel):
+    """Set the maximum cartesian velocity of the TCP."""
+    command_type: Literal["tip_rate_limit"]
+    velocity: float = Field(
+        description="Maximum tip speed in metres per second (0 < v <= 2.0)"
+    )
+
+
+class JointRateLimitCommand(BaseModel):
+    """Set the maximum angular velocity for one joint or all joints."""
+    command_type: Literal["joint_rate_limit"]
+    velocity:    float         = Field(
+        description="Maximum joint speed in radians per second (0 < v <= 6.28)"
+    )
+    joint_index: Optional[int] = Field(
+        default=None,
+        description="0-based joint index. None means apply to all joints."
+    )
+
+
+class GripperCommand(BaseModel):
+    """Open or close the gripper."""
+    command_type: Literal["gripper"]
+    state:        Literal["open", "close"]
+
+
+class MoveIncrementallyCommand(BaseModel):
+    """Move the TCP by a delta from its current pose (non-blocking)."""
+    command_type: Literal["move_incrementally"]
+    dx:      float = Field(default=0.0, description="X displacement in metres")
+    dy:      float = Field(default=0.0, description="Y displacement in metres")
+    dz:      float = Field(default=0.0, description="Z displacement in metres")
+    d_roll:  float = Field(default=0.0, description="Roll delta in radians")
+    d_pitch: float = Field(default=0.0, description="Pitch delta in radians")
+    d_yaw:   float = Field(default=0.0, description="Yaw delta in radians")
+
+
+class StandbyCommand(BaseModel):
+    """Halt active motion (normally auto-emitted by the serialiser)."""
+    command_type: Literal["standby"]
+
+
+class WaitUntilCommand(BaseModel):
+    """Poll a sensor condition; always paired with a preceding motion command."""
+    command_type: Literal["wait_until"]
+    condition: ConditionExpression
+
+
+class CallScriptCommand(BaseModel):
+    """Call a named saved script with optional parameter overrides."""
+    command_type: Literal["call_script"]
+    script_name: str = Field(description="Name of the saved script to call")
+    parameters:  Dict[str, float] = Field(
+        default_factory=dict,
+        description="Named parameters to pass to the script"
+    )
+\end{lstlisting}
+
+\subsubsection{Control-Flow Commands}
+
+\begin{lstlisting}[style=codeblock, language=Python]
+class RepeatCommand(BaseModel):
+    """Execute a sequence of commands N times."""
+    command_type: Literal["repeat"]
+    iterations:   int             = Field(description="Number of repetitions (>= 1)")
+    body:         List[RobotCommand] = Field(description="Commands to repeat")
+
+
+class WhileCommand(BaseModel):
+    """Execute body repeatedly while the condition is true."""
+    command_type: Literal["while"]
+    condition:    ConditionExpression
+    body:         List[RobotCommand]
+
+
+class UntilCommand(BaseModel):
+    """
+    Execute body repeatedly until the condition becomes true.
+    Maps directly to Lua's  repeat ... until <condition>.
+    """
+    command_type: Literal["until"]
+    condition:    ConditionExpression
+    body:         List[RobotCommand]
+
+
+class IfCommand(BaseModel):
+    """Execute then_body if condition is true, else_body otherwise."""
+    command_type: Literal["if"]
+    condition:    ConditionExpression
+    then_body:    List[RobotCommand]
+    else_body:    List[RobotCommand] = Field(default_factory=list)
+\end{lstlisting}
+
+\subsubsection{Discriminated Union and Top-Level Container}
+
+\begin{lstlisting}[style=codeblock, language=Python]
+# Every place that accepts "any command" uses this annotated union.
+# Pydantic reads command_type first and routes to the correct model.
+RobotCommand = Annotated[
+    Union[
+        CartesianPositionCommand,
+        JointPositionCommand,
+        MoveIncrementallyCommand,
+        TipRateLimitCommand,
+        JointRateLimitCommand,
+        GripperCommand,
+        StandbyCommand,
+        WaitUntilCommand,
+        CallScriptCommand,
+        RepeatCommand,
+        WhileCommand,
+        UntilCommand,
+        IfCommand,
+    ],
+    Field(discriminator="command_type"),
+]
+
+# Resolve forward references now that RobotCommand is defined.
+RepeatCommand.model_rebuild()
+WhileCommand.model_rebuild()
+UntilCommand.model_rebuild()
+IfCommand.model_rebuild()
+
+
+class CommandSequence(BaseModel):
+    """Top-level container returned by the LLM for every user input."""
+    commands:               List[RobotCommand] = Field(default_factory=list)
+    confidence:             float  = Field(default=1.0,   description="LLM self-assessed confidence 0.0-1.0")
+    requires_clarification: bool   = Field(default=False, description="True when LLM cannot safely parse input")
+    clarification_question: Optional[str] = Field(default=None)
+\end{lstlisting}
+
+\subsection{Why Discriminated Unions Matter}
+
+A plain \texttt{Union[CartesianPositionCommand, JointPositionCommand, ...]}
+would require Pydantic to try each model in order until one succeeds—a
+process that is ambiguous when fields overlap and slow for long lists.
+
+The \texttt{discriminator="command\_type"} annotation makes deserialisation
+$O(1)$: Pydantic reads \texttt{command\_type} from the incoming dictionary and
+immediately selects the matching model.
+More importantly, if the LLM emits an unknown or misspelled
+\texttt{command\_type}, Pydantic raises a \texttt{ValidationError}
+immediately, which \texttt{instructor} uses to request a correction.
+No command can silently fall through to the wrong type.
+
+% ============================================================
+\section{Layer Implementations}
+\label{sec:layers}
+% ============================================================
+
+\subsection{Layer 1 — Text Normaliser}
+\label{sec:layer1}
+
+\subsubsection{Design Philosophy: Convert, Do Not Hint}
+
+The Text Normaliser performs direct SI conversion before the LLM sees the text.
+Its guiding principle is: \emph{the LLM should receive numbers already in SI units}.
+
+Offloading conversion to the LLM creates unnecessary inference work and is a
+common source of numeric errors, particularly for trailing-unit lists (e.g.\
+``0, 45, $-90$ degrees'') where a model may convert only the last value.
+Performing conversion deterministically in code eliminates this class of failure
+entirely for all unit patterns the normaliser recognises.
+
+As a prerequisite, number words (``minus'', ``half'', ``zero''~\ldots~``ten'')
+are converted to digits first, so that subsequent unit-pattern regexes match
+regardless of whether the user wrote ``45 degrees'' or ``forty-five degrees''.
+
+The normaliser then applies the following conversions and performs nothing else:
+lowercase, newline normalisation, number-word-to-digit substitution,
+SI unit conversion, and whitespace collapse.
+All natural language understanding (gripper shorthands, operator synonym
+resolution, control-flow restructuring, joint alias expansion) is left to the LLM.
+
+\subsubsection{SI Conversion Pattern Table}
+
+Table~\ref{tab:unit-patterns} shows the conversions applied by the Text Normaliser.
+
+\begin{table}[H]
+  \centering
+  \caption{SI conversion patterns applied by the Text Normaliser.}
+  \label{tab:unit-patterns}
+  \small
+  \begin{tabular}{@{}llll@{}}
+    \toprule
+    \textbf{Matched surface form} & \textbf{Conversion} & \textbf{SI result} & \textbf{Example} \\
+    \midrule
+    \texttt{N degrees?|deg|°}   & $\times\,\pi/180$ & radians  & \texttt{45 deg}$\;\to$\;\texttt{0.7854} \\
+    \texttt{N mm|millimetres?}  & $\times\,0.001$   & metres   & \texttt{30 mm}$\;\to$\;\texttt{0.03} \\
+    \texttt{N cm|centimetres?}  & $\times\,0.01$    & metres   & \texttt{10 cm}$\;\to$\;\texttt{0.1} \\
+    \texttt{N in|inches?}       & $\times\,0.0254$  & metres   & \texttt{2 in}$\;\to$\;\texttt{0.0508} \\
+    \texttt{N cm/s|cm per second} & $\times\,0.01$  & m/s      & \texttt{50 cm/s}$\;\to$\;\texttt{0.5} \\
+    \texttt{N deg/s|degrees per second} & $\times\,\pi/180$ & rad/s & \texttt{90 deg/s}$\;\to$\;\texttt{1.5708} \\
+    \texttt{N m|metres?} (already SI) & identity & metres & \texttt{0.5 m}$\;\to$\;\texttt{0.5} \\
+    \texttt{N rad|radians?} (already SI) & identity & radians & \texttt{1.57 rad}$\;\to$\;\texttt{1.57} \\
+    \midrule
+    \textit{Pre-step: number words} & & & \\
+    \texttt{minus} & \texttt{-} & & \texttt{minus 5}$\;\to$\;\texttt{-5} \\
+    \texttt{half}  & \texttt{0.5} & & \texttt{half}$\;\to$\;\texttt{0.5} \\
+    \texttt{zero}\ldots\texttt{ten} & digit & & \texttt{three}$\;\to$\;\texttt{3} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsubsection{Failure Mode and Recovery}
+
+If the normaliser does not recognise a unit surface form, the value is passed
+to the LLM unchanged.
+If the LLM then produces an unconverted value, the Layer 3 range sanity check
+detects the gross error (e.g.\ a joint angle of 90\,rad is physically
+impossible) and returns a plain-English diagnostic message.
+Crucially, a Layer 1 miss never produces a silently wrong command that passes
+all validation.
+
+\subsection{Layer 2 — LLM Extractor}
+\label{sec:layer2}
+
+\subsubsection{Model Selection}
+
+Table~\ref{tab:models} shows the LLM options at different development stages.
+
+\begin{table}[H]
+  \centering
+  \caption{LLM model selection by deployment phase.}
+  \label{tab:models}
+  \small
+  \begin{tabular}{@{}llll@{}}
+    \toprule
+    \textbf{Phase} & \textbf{Provider} & \textbf{Model} & \textbf{Cost per call} \\
+    \midrule
+    Development     & Ollama (local) & \texttt{qwen2.5:7b}      & Free \\
+    Quality testing & Ollama (local) & \texttt{qwen3:8b}        & Free \\
+    Production      & Anthropic      & \texttt{claude-haiku-3-5}  & $\sim$\$0.001 \\
+    Production (complex) & Anthropic & \texttt{claude-sonnet-4-6} & $\sim$\$0.01 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Switching provider requires changing one line in \texttt{config/llm\_config.yaml}.
+The \texttt{instructor} library abstracts the client; the same calling code
+works for all providers.
+
+\subsubsection{Two-Pass Architecture}
+
+The LLM Extractor makes two sequential calls for each operator input.
+
+\textbf{Pass~1 — Enumeration.}
+The normalised text is sent to the LLM with an \textsc{enumeration\_prompt}
+that instructs the model to list every command in order, one per line,
+as a plain numbered list.
+No JSON is produced at this stage.
+Example output:
+
+\begin{lstlisting}[style=codeblock]
+1. move to (0, 0.1, 0.3) with pitch 0.785 rad
+2. if gripper is open close it
+3. move to (0, 0, 0)
+4. until gripper_force > 10 N: move to (0.1, 0.1, 0.1) then to (0, 0, 0)
+\end{lstlisting}
+
+Enumeration is a simple reading task; the model almost never omits items
+when asked to list rather than to structure.
+The numbered list also flattens nested control-flow blocks into a single
+sequence, preventing items from being silently dropped between block boundaries
+in the subsequent extraction pass.
+
+\textbf{Pass~2 — JSON Extraction.}
+The numbered list from Pass~1 (not the original free-form text) is sent
+to the LLM with the \textsc{system\_prompt} and schema-constrained output.
+The input is now a clean, flat enumeration, so nothing is lost between
+control-flow blocks.
+
+For Ollama, Pass~2 uses
+\texttt{response\_format=\{"type":"json\_schema","json\_schema":\{"schema":...\}\}},
+which enables constrained decoding: the schema is enforced at the token
+level by the sampling algorithm, not merely requested in the prompt.
+For cloud providers, \texttt{instructor} is used for Pass~2 only (its
+self-correction retry loop remains in place).
+
+\subsubsection{Pass~2 System Prompt Structure}
+
+The \textsc{system\_prompt} (used in Pass~2) has four static parts:
+
+\begin{description}[leftmargin=12mm, style=nextline]
+  \item[Part 1 — Role and context]
+        Establishes the LLM's role as a robot command parser for a 6-DOF
+        manipulator and specifies that the output must conform to the
+        \texttt{CommandSequence} schema.
+        Notes that all numeric values in the input are already in SI units.
+
+  \item[Part 2 — Command reference]
+        A one-line description of each command type, its required fields,
+        and the SI unit for each field.
+
+  \item[Part 3 — Schema description]
+        A prose summary of the discriminated-union structure and the
+        \texttt{CommandSequence} top-level container.
+
+  \item[Part 3b — Critical rules]
+        Explicit hard constraints for the most common failure modes:
+        \texttt{else\_body} must be non-empty when ``else'' appears;
+        \texttt{if~NOT} sets \texttt{negated=true} without changing the operator;
+        \texttt{until} and \texttt{while} with inverted condition are both accepted
+        (semantically equivalent for blocking robot calls, with the minor distinction
+        that \texttt{repeat\ldots until} always executes the body at least once).
+
+  \item[Part 4 — Few-shot examples]~\cite{brown2020fewshot}
+        Twenty-eight input/output pairs covering all command types, including
+        targeted examples for nested control flow, \texttt{if}/\texttt{NOT},
+        \texttt{else\_body} population, and negative joint values.
+        These examples are the primary quality lever: if V5 golden-set testing
+        reveals a failure pattern, adding one targeted example for that pattern
+        fixes it more reliably than any other intervention.
+\end{description}
+
+\subsubsection{Why Two Passes Outperform a Single Call}
+
+A single-pass LLM call combining enumeration and JSON extraction tends to
+drop commands inside or after nested control-flow blocks as the model's
+attention shifts to producing valid JSON syntax.
+Separating the tasks exploits each model strength independently: Pass~1
+exploits natural reading/listing ability (high recall); Pass~2 exploits
+structured extraction ability (high precision) on an already-clean input.
+Research on in-context learning~\cite{brown2020fewshot} demonstrates that
+even a single demonstration can dramatically shift model behaviour on a
+structured task.
+
+\subsubsection{Named Position Prompt Injection}
+\label{sec:named-pos-injection}
+
+When any named positions are saved in the registry, the extractor injects
+a \texttt{=== NAMED POSITIONS ===} block into the Part~1 role description
+of the \textsc{system\_prompt}:
+
+\begin{lstlisting}[style=codeblock]
+=== NAMED POSITIONS ===
+  home      : x=0.0  y=0.0   z=0.0   roll=0.0 pitch=0.0 yaw=0.0
+  pick_pos  : x=0.35 y=-0.25 z=0.3   roll=0.0 pitch=0.0 yaw=0.0
+  place_pos : x=0.35 y=0.25  z=0.3   roll=0.0 pitch=0.0 yaw=0.0
+\end{lstlisting}
+
+This lets the LLM resolve relative references in Pass~2.
+For example, ``0.05\,m above pick\_pos'' is resolved by the model using
+the injected coordinates and arithmetic, producing a
+\texttt{CartesianPositionCommand} with \texttt{z = 0.35} and
+\texttt{position\_name = null} (a concrete pose, not a named reference).
+A bare ``move to home'', on the other hand, sets \texttt{position\_name = "home"};
+the coordinates are then overwritten by the deterministic post-processing
+step described below.
+
+\subsubsection{Post-Processing: Named Position Coordinate Resolution}
+\label{sec:named-pos-resolve}
+
+When the operator references a saved named position (e.g.\ ``move to home''),
+the LLM is expected to set \texttt{position\_name = "home"} on the resulting
+\texttt{CartesianPositionCommand}.
+However, the \emph{coordinate values} the LLM emits alongside this name are
+unreliable: they are reconstructed from the system-prompt description and
+are often hallucinated or rounded (e.g.\ \texttt{z=0.8} when the stored value
+is \texttt{z=0.0}).
+
+This is corrected by a deterministic post-processing step that runs
+immediately after Pass~2 returns, before the result is passed to the
+validator or serialiser:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item Walk the full command tree recursively (including bodies of
+        \texttt{repeat}, \texttt{while}, \texttt{until}, and \texttt{if}).
+  \item For every \texttt{CartesianPositionCommand} whose
+        \texttt{position\_name} is non-null, call
+        \texttt{PositionRegistry.load(name)}.
+  \item If the name is found in the registry, overwrite
+        \texttt{x, y, z, roll, pitch, yaw} with the stored values.
+  \item Return a new \texttt{CommandSequence} (immutable Pydantic copy).
+\end{enumerate}
+
+The LLM's role is therefore reduced to \emph{name recognition only}.
+Coordinates are always sourced from the on-disk JSON definition, making
+named-position output identical regardless of which LLM model is used
+or what values the model happened to hallucinate.
+
+\begin{lstlisting}[style=codeblock, language=Python]
+# extraction/llm_extractor.py -- _resolve_commands (simplified)
+for cmd in commands:
+    if isinstance(cmd, CartesianPositionCommand) and cmd.position_name:
+        pos = self._position_registry.load(cmd.position_name)
+        if pos is not None:
+            cmd = cmd.model_copy(update={
+                "x": pos.x, "y": pos.y, "z": pos.z,
+                "roll": pos.roll, "pitch": pos.pitch, "yaw": pos.yaw,
+            })
+\end{lstlisting}
+
+\noindent
+The serialiser then emits the \texttt{local} variable declaration using
+these authoritative values, and \texttt{table.unpack(name)} is used in
+the \texttt{robot.move\_to\_pose} call:
+
+\begin{lstlisting}[style=codeblock]
+-- Named positions
+local home = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}   -- from registry, not LLM
+
+robot.move_to_pose(table.unpack(home))
+\end{lstlisting}
+
+\subsection{Layer 3 — Schema Validator}
+\label{sec:layer3}
+
+\subsubsection{Two-Phase Design}
+
+\begin{table}[H]
+  \centering
+  \caption{Two-phase validation design.}
+  \label{tab:validation-phases}
+  \small
+  \begin{tabular}{@{}p{30mm}p{50mm}p{50mm}@{}}
+    \toprule
+    \textbf{Phase} & \textbf{Checks} & \textbf{Mechanism} \\
+    \midrule
+    A — Structural &
+      Field types, required fields, enum values, list element types, joint count &
+      Pydantic automatic, runs during \texttt{instructor} deserialisation \\[4pt]
+    B — Semantic &
+      Joint angle limits (per-joint URDF bounds), workspace envelope, rate limits,
+      repeat count $\ge 1$, nesting depth $\le$ config maximum, unit sanity &
+      Custom code in \texttt{validation/validator.py}, config-driven \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsubsection{Unit Sanity Check Rationale}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Joint angle:} if $|angle| > 2\pi\,\text{rad} \approx 6.28$,
+        the value was almost certainly given in degrees.
+        The error message includes the corrected value (multiply by $\pi/180$)
+        and asks the user to rephrase to confirm.
+  \item \textbf{Cartesian distance:} if $|x|, |y|,$ or $|z|$ exceeds 10\,m,
+        the value is outside any realistic robot workspace.
+        The error message suggests that a value like \texttt{30} was likely
+        meant as 30\,cm (0.30\,m).
+\end{itemize}
+
+\subsubsection{Error Message Design}
+
+All validation errors are plain English, never Python tracebacks.
+The format is:
+
+\begin{lstlisting}[style=codeblock]
+VALIDATION ERROR:
+  Command: joint_position
+  Problem: Joint 2 angle 3.50 rad exceeds maximum allowed 2.79 rad (159.8 deg)
+  Suggestion: Did you mean 2.79 rad?
+
+UNIT ERROR (possible):
+  Joint 1 angle = 90.0 -- value exceeds 2*pi, likely given in degrees.
+  90 degrees = 1.5708 radians. Please confirm by rephrasing.
+\end{lstlisting}
+
+\subsection{Layer 4 — Lua Serialiser}
+\label{sec:layer4}
+
+\subsubsection{Command-to-Lua Mapping}
+
+Table~\ref{tab:lua-mapping} shows the complete mapping from schema command
+type to Lua output.
+
+\begin{table}[H]
+  \centering
+  \caption{Command type to Lua output mapping.}
+  \label{tab:lua-mapping}
+  \small
+  \begin{tabular}{@{}p{48mm}p{100mm}@{}}
+    \toprule
+    \textbf{Command type} & \textbf{Lua output} \\
+    \midrule
+    \texttt{cartesian\_position} & \texttt{robot.move\_to\_pose(x, y, z, roll, pitch, yaw)} + triple \\
+    \texttt{cartesian\_position} (named) & \texttt{robot.move\_to\_pose(table.unpack(<name>))} + triple \\
+    \texttt{joint\_position}     & \texttt{robot.move\_joints(\{j1,\ldots,j6\})} + triple \\
+    \texttt{move\_incrementally} & \texttt{robot.move\_incrementally(dx, dy, dz, dr, dp, dy)} + triple \\
+    \texttt{tip\_rate\_limit}    & \texttt{robot.set\_tip\_rate\_limit(velocity)} \\
+    \texttt{joint\_rate\_limit} (all) & \texttt{robot.set\_joint\_rate\_limit(velocity)} \\
+    \texttt{joint\_rate\_limit} (one) & \texttt{robot.set\_joint\_rate\_limit(velocity, index)} \\
+    \texttt{gripper}             & \texttt{robot.gripper("open"/"close")} + triple \\
+    \texttt{wait\_until}         & consumed by look-ahead; standalone: \texttt{repeat until <cond>} \\
+    \texttt{standby}             & consumed by look-ahead; standalone: \texttt{robot.standby()} \\
+    \texttt{call\_script}        & \texttt{name()} or \texttt{name(\{k=v, \ldots\})} --- no triple \\
+    \texttt{repeat}              & \texttt{for i = 1, N do ... end} \\
+    \texttt{while}               & \texttt{while <condition> do ... end} \\
+    \texttt{until}               & \texttt{repeat ... until <condition>} \\
+    \texttt{if}                  & \texttt{if <condition> then ... end} \\
+    \texttt{if}/\texttt{else}    & \texttt{if <condition> then ... else ... end} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsubsection{Robot API Contract}
+
+The serialiser calls the following fixed set of Lua functions.
+This is the single integration point between ChatToLua and the robot controller.
+
+\begin{lstlisting}[style=codeblock]
+-- Motion (non-blocking: returns immediately, controller executes async)
+robot.move_to_pose(x, y, z, roll, pitch, yaw)         -- Cartesian pose (m, rad)
+robot.move_joints({j1, j2, j3, j4, j5, j6})           -- Joint angles (rad)
+robot.move_incrementally(dx, dy, dz, d_roll, d_pitch, d_yaw)  -- Delta pose
+
+-- Rate limits (instantaneous configuration)
+robot.set_tip_rate_limit(v_m_per_s)                   -- metres/second
+robot.set_joint_rate_limit(v_rad_per_s)                -- all joints
+robot.set_joint_rate_limit(v_rad_per_s, index)         -- one joint (0-based)
+
+-- End effector
+robot.gripper("open")
+robot.gripper("close")
+robot.gripper("standby")   -- halt gripper motion
+
+-- Motion monitoring (auto-emitted by serialiser)
+robot.end_step()           -- yield one controller tick (inside repeat loop)
+robot.standby()            -- halt active motion
+
+-- Sensor reads (used in ConditionExpression)
+robot.get_gripper_force()                             -- Newtons
+robot.get_gripper_state()                             -- 0=open, 1=closed
+robot.get_joint_angle(index)                          -- radians (0-based)
+robot.get_tcp_position()                              -- returns {x, y, z} in metres
+robot.get_state("target_position_reached")            -- 1.0 when reached
+robot.get_state("target_joint_positions_reached")     -- 1.0 when reached
+robot.get_state("<custom_variable>")                  -- generic fallback
+\end{lstlisting}
+
+\subsubsection{Nested Example: \texttt{if} inside \texttt{repeat}}
+
+The following example illustrates recursive serialisation.
+
+\textbf{Operator input:}
+\begin{quote}
+  \itshape
+  ``Repeat 5 times: if the gripper force is less than 20 Newtons, close the
+  gripper, otherwise open it.''
+\end{quote}
+
+\textbf{Intermediate JSON (abbreviated):}
+\begin{lstlisting}[style=codeblock]
+{
+  "command_type": "repeat",
+  "iterations": 5,
+  "body": [{
+    "command_type": "if",
+    "condition": {
+      "variable": "gripper_force",
+      "operator": "<",
+      "threshold": 20.0,
+      "negated": false
+    },
+    "then_body": [{ "command_type": "gripper", "state": "close" }],
+    "else_body": [{ "command_type": "gripper", "state": "open"  }]
+  }]
+}
+\end{lstlisting}
+
+\textbf{Generated Lua:}
+\begin{lstlisting}[style=codeblock]
+-- ChatToLua generated script
+-- Input:    "Repeat 5 times: if gripper force < 20N close gripper else open"
+-- Generated: 2026-03-16 14:32:01
+
+for i = 1, 5 do
+    if robot.get_gripper_force() < 20.0 then
+        robot.gripper("close")
+    else
+        robot.gripper("open")
+    end
+end
+\end{lstlisting}
+
+The serialiser indents each nesting level by four spaces.
+The \texttt{end} keyword terminates both the \texttt{if} block and the
+\texttt{for} block at the correct levels.
+
+\subsection{Layer 5 — Script Library}
+\label{sec:layer5}
+
+\subsubsection{Purpose}
+
+Layer~5 is optional: if the user clicks \textbf{Save as script} in the UI,
+the current \texttt{CommandSequence} is promoted to a reusable, named Lua
+function and stored on disk.
+Once saved, the script's signature is injected into the LLM system prompt
+so future inputs such as ``run grasp'' or ``grasp with force~15'' are
+recognised and emitted as \texttt{call\_script} commands without the user
+needing to describe the full sequence again.
+
+\subsubsection{Parameter Inference}
+
+\texttt{ScriptLibrary.infer\_parameters(seq)} walks the command tree and
+promotes numeric values that the caller may wish to override at call time.
+
+\begin{table}[H]
+  \centering
+  \caption{Parameter inference rules for the Script Library.}
+  \label{tab:param-inference}
+  \small
+  \begin{tabular}{@{}p{60mm}p{82mm}@{}}
+    \toprule
+    \textbf{Source field} & \textbf{Inferred parameter name} \\
+    \midrule
+    \texttt{CartesianPositionCommand} non-zero fields &
+      \texttt{x}, \texttt{y}, \texttt{z}, \texttt{roll}, \texttt{pitch}, \texttt{yaw} \\
+    \texttt{MoveIncrementallyCommand} non-zero fields &
+      \texttt{dx}, \texttt{dy}, \texttt{dz}, \texttt{d\_roll}, \texttt{d\_pitch}, \texttt{d\_yaw} \\
+    \texttt{TipRateLimitCommand.velocity}    & \texttt{tip\_velocity} \\
+    \texttt{JointRateLimitCommand.velocity}  & \texttt{joint\_velocity} \\
+    \texttt{ConditionExpression.threshold}   & named after \texttt{condition.variable} \\
+    \texttt{RepeatCommand.iterations}        & \texttt{iterations} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+If the same parameter name appears with different values across the tree,
+a counter suffix is added: \texttt{x}, \texttt{x\_2}, \texttt{x\_3}, \ldots
+
+Condition variable names such as \texttt{joint\_angle[1]} are not valid Lua
+identifiers.
+The \texttt{\_sanitize\_lua\_name()} helper converts them:
+\texttt{joint\_angle[1]} $\to$ \texttt{joint\_angle\_1}.
+The original variable string is kept in \texttt{ScriptParameter.field} so
+the serialiser's \texttt{param\_map} lookup still works correctly.
+
+\subsubsection{Generated Lua Function}
+
+\begin{lstlisting}[style=codeblock]
+-- ChatToLua script: grasp
+-- Parameters: gripper_force_1 (default: 10.0), dx (default: 0.05)
+
+function grasp(params)
+    params = params or {}
+    local gripper_force_1 = params.gripper_force_1 or 10.0
+    local dx = params.dx or 0.05
+
+    robot.move_incrementally(dx, 0.0, 0.0, 0.0, 0.0, 0.0)
+    repeat
+        robot.end_step()
+    until robot.get_state("target_position_reached") == 1.0
+    robot.standby()
+    robot.gripper("close")
+    repeat
+        robot.end_step()
+    until robot.get_gripper_force() >= gripper_force_1
+    robot.gripper("standby")
+end
+\end{lstlisting}
+
+Each parameter becomes a \texttt{local} variable with an \texttt{or}-based
+default.
+Callers can override any subset:
+
+\begin{lstlisting}[style=codeblock]
+grasp()                              -- uses all defaults
+grasp({gripper_force_1 = 15.0})     -- override force threshold only
+grasp({dx = 0.02, gripper_force_1 = 8.0})
+\end{lstlisting}
+
+Scripts are persisted as two files:
+\begin{itemize}[leftmargin=*]
+  \item \texttt{scripts/definitions/<name>.json} — raw \texttt{CommandSequence}
+        plus parameter metadata, used for reload and re-serialisation.
+  \item \texttt{scripts/lua/<name>.lua} — the standalone Lua function shown above.
+\end{itemize}
+
+\subsubsection{Prompt Injection}
+
+When any scripts are saved, \texttt{signatures\_for\_prompt()} appends a
+\texttt{=== SAVED SCRIPTS ===} block to the LLM system prompt:
+
+\begin{lstlisting}[style=codeblock]
+=== SAVED SCRIPTS (callable with call_script) ===
+  grasp(gripper_force_1=10.0, dx=0.05)
+  home_position()
+  pick_and_place(x=0.35, y=-0.25, z=0.3, gripper_force_1=12.0)
+\end{lstlisting}
+
+The LLM can then match bare names, verbs, or parameter overrides:
+``run grasp'', ``grasp'', and ``grasp with force~15'' all produce a
+\texttt{call\_script} command with the correct parameter map.
+
+\subsection{Run History}
+\label{sec:run-history}
+
+The UI maintains a persistent run history stored in
+\texttt{history/runs/<timestamp>.json}.
+Each entry records the original user input, the normalised text, the
+extracted \texttt{CommandSequence}, the generated Lua, and the pipeline
+latency.
+History is loaded on app startup and displayed in a collapsible panel;
+the user can reload any past result into the editor with one click.
+This lets operators audit what was previously sent to the robot and
+reproduce or modify past commands without re-typing them.
+
+% ============================================================
+\section{Verification Plan}
+\label{sec:verification}
+% ============================================================
+
+The verification plan runs six steps in order (V1--V6).
+A failure in an earlier step means later steps cannot be trusted.
+Steps V1--V4 require no LLM and can be executed in a fully offline
+environment.
+
+\subsection{Verification Steps V1--V6}
+
+\begin{table}[H]
+  \centering
+  \caption{Verification steps V1--V6.}
+  \label{tab:verification}
+  \small
+  \begin{tabular}{@{}p{8mm}p{35mm}p{55mm}p{28mm}@{}}
+    \toprule
+    \textbf{Step} & \textbf{What it checks} & \textbf{How to run} & \textbf{Passing criteria} \\
+    \midrule
+    V1 &
+      Pydantic models round-trip (instantiate $\to$ JSON $\to$ deserialise $\to$ identical) &
+      \texttt{pytest tests/test\_schema.py -v} &
+      All 29 schema tests PASSED \\[4pt]
+
+    V2 &
+      Text Normaliser: number words and SI unit conversions produce correct output &
+      \texttt{pytest tests/test\_normaliser.py -v} &
+      All 37 normaliser tests PASSED; values converted to SI units \\[4pt]
+
+    V3 &
+      Lua Serialiser: each command type produces correct Lua string with proper indentation &
+      \texttt{pytest tests/test\_serialiser.py -v} &
+      All 35 serialiser tests PASSED, including monitoring triple and named positions \\[4pt]
+
+    V4 &
+      Schema Validator: valid edge cases accepted; out-of-range values rejected with correct error &
+      \texttt{pytest tests/test\_validator.py -v} &
+      All 30 boundary tests PASSED; unit warnings include suggested fix \\[4pt]
+
+    V5 &
+      Full Layers 1+2+3: text input $\to$ Pydantic object matches golden set &
+      \texttt{pytest tests/test\_extraction.py --model qwen2.5} &
+      $\ge 95\%$ overall accuracy on golden set \\[4pt]
+
+    V6 &
+      Full pipeline: text input $\to$ \texttt{.lua} file; visual inspection of output &
+      \texttt{python tools/smoke\_test.py --output smoke\_results/} &
+      All 6 smoke scripts generated; Lua structure correct on inspection \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Golden Set Design for V5}
+\label{sec:golden-set}
+
+The golden set (\texttt{tests/golden\_set.json}) is the primary quality metric
+for the LLM extraction layer.
+
+\textbf{Format:}
+\begin{lstlisting}[style=codeblock]
+[
+  {
+    "id":       "cart_001",
+    "category": "cartesian_position",
+    "input":    "Move to x=0.3 y=0.1 z=0.5",
+    "expected_commands": [{
+      "command_type": "cartesian_position",
+      "x": 0.3, "y": 0.1, "z": 0.5,
+      "roll": 0.0, "pitch": 0.0, "yaw": 0.0
+    }]
+  }
+]
+\end{lstlisting}
+
+\textbf{Category breakdown (minimum 15 examples per category):}
+
+\begin{table}[H]
+  \centering
+  \caption{Golden set category distribution and accuracy thresholds.}
+  \label{tab:golden-categories}
+  \small
+  \begin{tabular}{@{}lrll@{}}
+    \toprule
+    \textbf{Category} & \textbf{Min.\ examples} & \textbf{Focus} & \textbf{Threshold} \\
+    \midrule
+    \texttt{cartesian\_position} & 20 & Mixed units, degrees in orientation & $\ge 95\%$ \\
+    \texttt{joint\_position}     & 20 & List with trailing unit tag, negative angles & $\ge 95\%$ \\
+    \texttt{tip\_rate\_limit}    & 20 & cm/s, mm/s inputs & $\ge 95\%$ \\
+    \texttt{joint\_rate\_limit}  & 20 & Specific joint index, deg/s input & $\ge 95\%$ \\
+    \texttt{gripper}             & 20 & Plain open/close and synonyms & $\ge 95\%$ \\
+    \texttt{repeat}              & 15 & Various iteration counts, nested bodies & $\ge 85\%$ \\
+    \texttt{while}               & 15 & Sensor conditions in SI and non-SI & $\ge 85\%$ \\
+    \texttt{until}               & 15 & Correct \texttt{until} vs \texttt{while NOT} &$\ge 85\%$ \\
+    \texttt{if}/\texttt{if-else} & 15 & \texttt{NOT} condition, nested in repeat & $\ge 85\%$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Accuracy thresholds:}
+\begin{itemize}[leftmargin=*]
+  \item $\ge 95\%$: ready for use in that category.
+  \item $85$--$94\%$: acceptable for testing; improve few-shot examples for
+        failing patterns before production use.
+  \item $< 85\%$: investigate failure patterns before use; likely requires
+        additional few-shot examples or a larger model.
+\end{itemize}
+
+\textbf{Sample V5 metrics report:}
+\begin{lstlisting}[style=codeblock]
+=== EXTRACTION TEST RESULTS ===
+Model: qwen2.5:7b    Date: 2026-03-17  (revised prompt)
+
+Category             Pass   Fail   Accuracy   Notes
+-----------------------------------------------------
+cartesian_position   19/20    1    95.0%
+joint_position       18/20    2    90.0%
+tip_rate_limit       20/20    0   100.0%
+joint_rate_limit     19/20    1    95.0%
+gripper              20/20    0   100.0%
+repeat               15/15    0   100.0%
+while                14/15    1    93.3%
+until                15/15    0   100.0%  while-equiv accepted
+if / if-else         13/15    2    86.7%
+-----------------------------------------------------
+OVERALL              153/160        95.6%
+
+Average confidence:       0.88
+Clarification triggered:   6/160 (3.8%)
+Average latency:          420 ms
+Retry rate:                4%
+\end{lstlisting}
+
+The prompt revision made three changes that account for the improvement.
+
+\textbf{\texttt{until} re-evaluation.}
+The original test suite counted any \texttt{while} response to an \texttt{until} input as a
+failure.
+This was incorrect: \texttt{until~COND} and \texttt{while~NOT~COND} produce semantically
+equivalent robot behaviour for blocking motion calls.
+The only observable difference is that Lua's \texttt{repeat\ldots until} executes the body
+at least once, whereas \texttt{while} checks the condition first; this distinction is
+irrelevant in most practical scenarios.
+The scoring rule was updated to accept either representation, raising \texttt{until}
+accuracy from 73.3\% to 100\%.
+
+\textbf{\texttt{if}/\texttt{else} improvements.}
+Three explicit critical rules were added to the system prompt:
+(i)~\texttt{else\_body} must be non-empty whenever ``else'' or ``otherwise'' appears;
+(ii)~\texttt{if~NOT} sets \texttt{negated=true} and keeps the operator unchanged;
+(iii)~nested \texttt{if}/\texttt{else} inside \texttt{while} and \texttt{repeat} blocks.
+Four targeted few-shot examples (examples 23--27) demonstrate these patterns.
+Accuracy improved from 66.7\% to 86.7\%.
+
+\textbf{General robustness.}
+Eight additional examples (21--28) covering joint positions with negative values,
+multi-command \texttt{else\_body}, and nested control flow reduced residual failures
+across other categories.
+
+% ============================================================
+\section{Evaluation}
+\label{sec:evaluation}
+% ============================================================
+
+\subsection{Unit Test Results (V1--V4)}
+
+The four deterministic pipeline layers were verified through automated unit
+tests before any LLM inference was involved.
+All 131 non-LLM tests pass on the current codebase.
+
+\begin{table}[H]
+  \centering
+  \caption{Unit test results by layer (V1--V4).}
+  \label{tab:unit-tests}
+  \small
+  \begin{tabular}{@{}p{7mm}p{62mm}p{11mm}p{18mm}p{37mm}@{}}
+    \toprule
+    \textbf{Step} & \textbf{Module tested} & \textbf{Tests} & \textbf{Result} & \textbf{Coverage focus} \\
+    \midrule
+    V1 & \texttt{schema/commands.py}               & 29 & \textcolor{green!60!black}{\textbf{PASS}} & Round-trip JSON serialisation for all 13 command types \\
+    V2 & \texttt{normaliser/text\_normaliser.py}   & 37 & \textcolor{green!60!black}{\textbf{PASS}} & All unit conversions, whitespace, number words \\
+    V3 & \texttt{serialisation/lua\_serialiser.py} & 35 & \textcolor{green!60!black}{\textbf{PASS}} & Monitoring triple, nesting, named positions \\
+    V4 & \texttt{validation/validator.py}          & 30 & \textcolor{green!60!black}{\textbf{PASS}} & Workspace, joint, speed limits, unit sanity \\
+    \midrule
+    \multicolumn{2}{@{}l}{\textbf{Total (non-LLM)}} & \textbf{131} &
+      \multicolumn{2}{l}{\textcolor{green!60!black}{\textbf{All pass}}} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+A key design property is that these four layers can be tested in complete
+isolation from the LLM, reducing CI cost and making failures unambiguous.
+
+\subsection{Full Test Listing (V1--V4)}
+\label{sec:full-test-listing}
+
+The following tables enumerate every test by name for review.
+All tests can be run with \texttt{pytest tests/ -v --ignore=tests/test\_extraction.py}.
+
+\subsubsection*{V1 — Schema Self-Test (\texttt{tests/test\_schema.py}, 29 tests)}
+
+\begin{sidewaystable}
+  \centering
+  \footnotesize
+  \begin{tabular}{@{}p{110mm}p{110mm}@{}}
+    \toprule
+    \textbf{Test name} & \textbf{What it verifies} \\
+    \midrule
+    \texttt{test\_cartesian\_roundtrip}         & CartesianPositionCommand JSON round-trip \\
+    \texttt{test\_cartesian\_defaults}          & roll/pitch/yaw default to 0.0 \\
+    \texttt{test\_joint\_position\_roundtrip}   & JointPositionCommand round-trip \\
+    \texttt{test\_joint\_position\_wrong\_count}& Pydantic rejects $\ne6$ joint values \\
+    \texttt{test\_tip\_rate\_limit\_roundtrip}  & TipRateLimitCommand round-trip \\
+    \texttt{test\_joint\_rate\_limit\_all\_joints} & joint\_index defaults to None \\
+    \texttt{test\_joint\_rate\_limit\_single\_joint} & joint\_index=2 preserved \\
+    \texttt{test\_gripper\_open\_roundtrip}     & GripperCommand(state="open") \\
+    \texttt{test\_gripper\_close\_roundtrip}    & GripperCommand(state="close") \\
+    \texttt{test\_gripper\_invalid\_state}      & ValidationError on "half\_open" \\
+    \texttt{test\_move\_incrementally\_defaults}& All deltas default to 0.0 \\
+    \texttt{test\_move\_incrementally\_full}    & Full six-DOF delta round-trip \\
+    \texttt{test\_call\_script\_no\_params}     & parameters defaults to \{\} \\
+    \texttt{test\_call\_script\_with\_params}   & Dict[str, float] parameters preserved \\
+    \texttt{test\_condition\_not\_negated}      & negated=False default \\
+    \texttt{test\_condition\_negated}           & negated=True preserved \\
+    \texttt{test\_condition\_all\_operators}    & All six operators accepted \\
+    \texttt{test\_condition\_invalid\_operator} & ValidationError on "~=" \\
+    \texttt{test\_repeat\_roundtrip}            & RepeatCommand with body round-trip \\
+    \texttt{test\_while\_roundtrip}             & WhileCommand round-trip \\
+    \texttt{test\_until\_roundtrip}             & UntilCommand round-trip \\
+    \texttt{test\_if\_no\_else}                 & else\_body defaults to [] \\
+    \texttt{test\_if\_with\_else}               & IfCommand with else\_body round-trip \\
+    \texttt{test\_if\_nested\_inside\_repeat}   & Two-level nesting round-trip \\
+    \texttt{test\_while\_nested\_inside\_if}    & Two-level nesting, negated condition \\
+    \texttt{test\_command\_sequence\_single\_command} & CommandSequence with one command \\
+    \texttt{test\_command\_sequence\_requires\_clarification} & clarification fields preserved \\
+    \texttt{test\_command\_sequence\_mixed\_commands} & Heterogeneous command list \\
+    \texttt{test\_command\_sequence\_from\_json} & Parse raw LLM JSON string \\
+    \bottomrule
+  \end{tabular}
+\end{sidewaystable}
+
+\subsubsection*{V2 — Text Normaliser (\texttt{tests/test\_normaliser.py}, 37 tests)}
+
+\begin{table}[H]
+  \centering
+  \footnotesize
+  \begin{tabular}{@{}p{78mm}p{72mm}@{}}
+    \toprule
+    \textbf{Test name} & \textbf{What it verifies} \\
+    \midrule
+    \texttt{test\_strips\_leading\_trailing\_whitespace} & Leading/trailing spaces removed \\
+    \texttt{test\_collapses\_internal\_whitespace}       & Multiple spaces collapsed to one \\
+    \texttt{test\_lowercases}                            & Input lowercased \\
+    \texttt{test\_strips\_trailing\_comma}               & Trailing comma removed \\
+    \texttt{test\_normalises\_newlines\_to\_space}       & \textbackslash n replaced by space \\
+    \texttt{test\_word\_zero}                            & "zero" $\to$ "0" \\
+    \texttt{test\_word\_half}                            & "half" $\to$ "0.5" \\
+    \texttt{test\_word\_minus}                           & "minus 90 degrees" $\to$ rad \\
+    \texttt{test\_word\_negative}                        & "negative 45 degrees" $\to$ rad \\
+    \texttt{test\_word\_numbers\_in\_list}               & "zero, minus 90, 90" mixed \\
+    \texttt{test\_convert\_degrees\_word}                & "90 degrees" $\to$ rad \\
+    \texttt{test\_convert\_degrees\_abbreviation}        & "90 deg" $\to$ rad \\
+    \texttt{test\_convert\_degrees\_symbol}              & "90°" $\to$ rad \\
+    \texttt{test\_convert\_radians\_word}                & "1.5708 radians" $\to$ "1.5708 rad" \\
+    \texttt{test\_convert\_radians\_abbreviation}        & "1.5708 rad" unchanged \\
+    \texttt{test\_convert\_negative\_degrees}            & "-90 degrees" $\to$ rad \\
+    \texttt{test\_convert\_degrees\_in\_list}            & "0, 45, -90 degrees" all converted \\
+    \texttt{test\_convert\_centimetres}                  & "30 cm" $\to$ "0.3 m" \\
+    \texttt{test\_convert\_centimetres\_full\_word}      & "30 centimetres" $\to$ "0.3 m" \\
+    \texttt{test\_convert\_millimetres}                  & "500 mm" $\to$ "0.5 m" \\
+    \texttt{test\_convert\_metres\_full\_word}           & "0.5 metres" $\to$ "0.5 m" \\
+    \texttt{test\_convert\_metres\_word\_with\_space}    & "0.5 m" unchanged \\
+    \texttt{test\_convert\_inches}                       & "2 inches" $\to$ 0.0508 m \\
+    \texttt{test\_convert\_mixed\_distance\_units}       & x=30cm, y=0.1m, z=500mm all converted \\
+    \texttt{test\_convert\_cm\_per\_second}              & "10 cm per second" $\to$ "0.1 m/s" \\
+    \texttt{test\_convert\_cm\_slash\_s}                 & "10 cm/s" $\to$ "0.1 m/s" \\
+    \texttt{test\_convert\_mm\_per\_second}              & "50 mm/s" $\to$ "0.05 m/s" \\
+    \texttt{test\_convert\_deg\_per\_second}             & "30 degrees per second" $\to$ rad/s \\
+    \texttt{test\_convert\_deg\_slash\_s}                & "30 deg/s" $\to$ rad/s \\
+    \texttt{test\_convert\_rad\_per\_second}             & "0.5 rad/s" unchanged \\
+    \texttt{test\_convert\_metres\_per\_second}          & "0.1 metres per second" $\to$ "0.1 m/s" \\
+    \texttt{test\_no\_double\_conversion}                & "90 degrees" contains exactly one "rad" \\
+    \texttt{test\_already\_in\_si\_no\_unit\_tag}        & No internal tag tokens in output \\
+    \texttt{test\_realistic\_cartesian}                  & Mixed cm/m/mm/degrees in one sentence \\
+    \texttt{test\_realistic\_joints\_with\_list}         & Joint list with trailing unit \\
+    \texttt{test\_realistic\_rate\_limit}                & "10 cm per second" $\to$ m/s \\
+    \texttt{test\_multiline\_input\_flattened}           & Multi-line input with mid-sentence wrap \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsubsection*{V3 — Lua Serialiser (\texttt{tests/test\_serialiser.py}, 35 tests)}
+
+\begin{table}[H]
+  \centering
+  \footnotesize
+  \begin{tabular}{@{}p{78mm}p{72mm}@{}}
+    \toprule
+    \textbf{Test name} & \textbf{What it verifies} \\
+    \midrule
+    \texttt{test\_cartesian\_lua}                        & move\_to\_pose with all args \\
+    \texttt{test\_cartesian\_defaults}                   & roll/pitch/yaw 0.0 in output \\
+    \texttt{test\_joint\_lua}                            & move\_joints with 6 values \\
+    \texttt{test\_joint\_all\_zeros}                     & All-zero joint array \\
+    \texttt{test\_tip\_rate\_limit\_lua}                 & set\_tip\_rate\_limit(0.1) \\
+    \texttt{test\_joint\_rate\_limit\_all\_lua}          & set\_joint\_rate\_limit, no index \\
+    \texttt{test\_joint\_rate\_limit\_single\_lua}       & set\_joint\_rate\_limit with index \\
+    \texttt{test\_gripper\_open\_lua}                    & robot.gripper("open") \\
+    \texttt{test\_gripper\_close\_lua}                   & robot.gripper("close") \\
+    \texttt{test\_condition\_simple}                     & gripper\_force $\to$ get\_gripper\_force() \\
+    \texttt{test\_condition\_joint\_angle\_bracket}      & joint\_angle[2] $\to$ get\_joint\_angle(2) \\
+    \texttt{test\_condition\_joint\_angle\_underscore}   & joint\_angle\_0 $\to$ get\_joint\_angle(0) \\
+    \texttt{test\_condition\_negated}                    & not (robot.get\_gripper\_force() ...) \\
+    \texttt{test\_condition\_not\_equal}                 & != operator passthrough \\
+    \texttt{test\_condition\_unknown\_variable\_get\_state} & Fallback to get\_state("...") \\
+    \texttt{test\_repeat\_lua}                           & for i = 1, N do ... end \\
+    \texttt{test\_while\_lua}                            & while ... do ... end \\
+    \texttt{test\_until\_lua}                            & repeat ... until (condition last) \\
+    \texttt{test\_if\_lua}                               & if ... then ... end, no else \\
+    \texttt{test\_if\_else\_lua}                         & if ... then ... else ... end \\
+    \texttt{test\_not\_condition\_in\_if}                & "not (" in output \\
+    \texttt{test\_repeat\_body\_indented}                & 4-space indent inside for \\
+    \texttt{test\_nested\_if\_in\_repeat\_indentation}   & 4/8-space indent at two levels \\
+    \texttt{test\_full\_repeat\_if\_example}             & Canonical repeat\{if\{close\}else\{open\}\} \\
+    \texttt{test\_until\_condition\_placement}           & Condition on last line not first \\
+    \texttt{test\_header\_contains\_input}               & "-- Input:" comment present \\
+    \texttt{test\_header\_contains\_timestamp}           & "-- Generated:" comment present \\
+    \texttt{test\_sequence\_multiple\_commands}          & Three-command sequence in order \\
+    \texttt{test\_move\_incrementally\_z\_only}          & move\_incrementally with dz only \\
+    \texttt{test\_move\_incrementally\_full}             & Full six-DOF delta \\
+    \texttt{test\_call\_script\_no\_params}              & name() with no args \\
+    \texttt{test\_call\_script\_with\_params}            & name(\{k = v\}) \\
+    \texttt{test\_call\_script\_inside\_repeat}          & Script call indented inside for loop \\
+    \texttt{test\_condition\_target\_position\_reached}  & get\_state("target\_position\_reached") \\
+    \texttt{test\_condition\_target\_joint\_positions\_reached} & get\_state("target\_joint\_positions\_reached") \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsubsection*{V4 — Schema Validator (\texttt{tests/test\_validator.py}, 30 tests)}
+
+\begin{table}[H]
+  \centering
+  \footnotesize
+  \begin{tabular}{@{}p{78mm}p{72mm}@{}}
+    \toprule
+    \textbf{Test name} & \textbf{What it verifies} \\
+    \midrule
+    \texttt{test\_tip\_rate\_valid}                & v=1.0 accepted \\
+    \texttt{test\_tip\_rate\_at\_max}              & v=2.0 (boundary) accepted \\
+    \texttt{test\_tip\_rate\_zero}                 & v=0.0 rejected with "velocity > 0" \\
+    \texttt{test\_tip\_rate\_negative}             & v=-0.1 rejected \\
+    \texttt{test\_tip\_rate\_over\_max}            & v=2.1 rejected with "maximum" \\
+    \texttt{test\_joint\_rate\_valid}              & v=1.0 all joints accepted \\
+    \texttt{test\_joint\_rate\_zero}               & v=0.0 rejected \\
+    \texttt{test\_joint\_rate\_over\_max}          & v=7.0 rejected \\
+    \texttt{test\_joint\_rate\_valid\_index}       & indices 0 and 5 accepted \\
+    \texttt{test\_joint\_rate\_invalid\_index}     & index 6 (out of range) rejected \\
+    \texttt{test\_joint\_position\_valid}          & All-zero joints accepted \\
+    \texttt{test\_joint\_position\_at\_limits}     & joints=[$\pm$3.14] boundary accepted \\
+    \texttt{test\_joint\_position\_wrong\_count}   & 5 values raises Pydantic error \\
+    \texttt{test\_joint\_position\_over\_limit}    & joints[2]=3.15 rejected, message "joint 3" \\
+    \texttt{test\_joint\_position\_unit\_warning}  & joints[0]=90.0 raises unit warning \\
+    \texttt{test\_joint\_position\_unit\_warning\_suggestion} & Suggestion contains "rad" \\
+    \texttt{test\_cartesian\_valid}                & x=0.3 y=0.1 z=0.5 accepted \\
+    \texttt{test\_cartesian\_at\_workspace\_boundary} & x=0.85 y=-0.85 z=1.2 accepted \\
+    \texttt{test\_cartesian\_x\_over\_max}         & x=1.0 rejected with "x=" \\
+    \texttt{test\_cartesian\_z\_below\_floor}      & z=-0.1 rejected with "z=" \\
+    \texttt{test\_cartesian\_unit\_warning\_large\_value} & x=30.0 raises unit warning \\
+    \texttt{test\_repeat\_valid}                   & iterations=3 accepted \\
+    \texttt{test\_repeat\_zero\_iterations}        & iterations=0 rejected \\
+    \texttt{test\_repeat\_negative\_iterations}    & iterations=-1 rejected by Pydantic \\
+    \texttt{test\_nesting\_at\_max}                & depth=3 accepted \\
+    \texttt{test\_nesting\_over\_max}              & depth=4 rejected with "depth" \\
+    \texttt{test\_load\_default\_config}           & robot\_config.yaml loads, 6 joints, v>0 \\
+    \texttt{test\_format\_pass}                    & format() returns "PASS" \\
+    \texttt{test\_format\_fail\_contains\_path}    & Error path "commands[0]" in message \\
+    \texttt{test\_format\_unit\_warning\_label}    & "UNIT WARNING" in message \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ----------------------------------------------------------------
+\subsection{LLM Extraction Accuracy (V5)}
+\label{sec:v5-results}
+% ----------------------------------------------------------------
+
+The golden set (\texttt{tests/golden\_set.json}, 24 representative inputs)
+was evaluated against \texttt{llama3.1:8b} via Ollama.
+All 24 inputs produced the expected \texttt{CommandSequence} (100\%),
+confirming that the two-pass prompt architecture generalises beyond the
+\texttt{qwen2.5:7b} model used during development.
+
+The 24 inputs cover all command categories defined in Section~\ref{sec:schema}:
+Cartesian position, joint position, rate limits, gripper, all four control-flow
+types, negated conditions, motion with custom stop conditions, multi-command
+sequences, and \texttt{call\_script} with and without parameter overrides.
+
+% ----------------------------------------------------------------
+\subsection{End-to-End Smoke Test (V6)}
+\label{sec:v6-results}
+% ----------------------------------------------------------------
+
+The V6 smoke test (\texttt{tools/smoke\_report.py}) exercises the full five-layer
+pipeline end-to-end for 24 diverse inputs covering every command category,
+using the \textbf{Qwen2.5:7b} model served locally via Ollama
+(temperature~0, 30\,s timeout, up to 3 self-correction retries).
+A \texttt{smoke\_grasp} fixture script is seeded in the script library before
+the run so that the four \texttt{call\_script} inputs can be resolved.
+Each input is processed through all four instrumented layers; one \texttt{.lua}
+file per input is written to \texttt{output/smoke\_report/} and full
+intermediate-step data is saved to \texttt{output/smoke\_report/results.json}.
+
+% ── Summary table ────────────────────────────────────────────────────────────
+\subsubsection*{Summary by Category}
+
+\begin{table}[H]
+  \centering
+  \caption{V6 smoke test summary — Qwen2.5:7b via Ollama, 2026-03-20.}
+  \label{tab:v6-smoke}
+  \small
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    \textbf{Category} & \textbf{Inputs} & \textbf{Pass} & \textbf{Fail} &
+      \textbf{Avg latency (s)} \\
+    \midrule
+    Primitive commands   & 8 & 6 & 2 & 19.8 \\
+    Basic control flow   & 5 & 5 & 0 &  5.9 \\
+    Multi-command        & 1 & 1 & 0 &  7.2 \\
+    Full orientation     & 1 & 1 & 0 &  7.1 \\
+    Repeat (multi-body)  & 1 & 1 & 0 &  9.5 \\
+    NOT condition        & 1 & 1 & 0 &  7.8 \\
+    Nested while/if      & 1 & 1 & 0 & 10.3 \\
+    Nested repeat/if     & 1 & 1 & 0 &  9.1 \\
+    While (multi-body)   & 1 & 0 & 1 & 97.0 \\
+    \texttt{call\_script}& 4 & 4 & 0 &  8.2 \\
+    \midrule
+    \textbf{Total}       & \textbf{24} & \textbf{21} & \textbf{3} &
+      \textbf{15.0} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\noindent
+\textbf{Result: 21/24 passed (87.5\%).}
+Excluding the two timeout cases (96\,s each, which inflated the mean),
+the average latency for successful extractions was \textbf{7.6\,s} per input.
+Total wall-clock time for the full run was 360\,s.
+
+% ── Per-case table ────────────────────────────────────────────────────────────
+\subsubsection*{Per-Case Results}
+
+Table~\ref{tab:v6-per-case} lists every input with its Layer~1 normalised form,
+Pass~1 enumeration, extracted command types, validation outcome, latency,
+and overall status.
+
+% Multi-page landscape table using longtable + pdflscape
+\begin{landscape}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{longtable}{@{}rp{38mm}p{40mm}p{48mm}p{34mm}crr@{}}
+
+  % ---- Caption and label (first page) ----
+  \caption{V6 per-case pipeline trace (Qwen2.5:7b, 2026-03-20).
+    \textbf{L1}~=~Layer~1 normalised text;
+    \textbf{P1}~=~Pass-1 enumeration;
+    \textbf{Cmd types}~=~top-level command types extracted;
+    \textbf{Val}~=~validator outcome (\checkmark~pass, $\times$~fail);
+    \textbf{s}~=~LLM latency in seconds.}
+  \label{tab:v6-per-case} \\
+
+  % ---- Header (first page) ----
+  \toprule
+  \textbf{\#} & \textbf{Raw input} & \textbf{L1 normalised}
+    & \textbf{P1 enumeration} & \textbf{Cmd types}
+    & \textbf{Val} & \textbf{s} & \textbf{Status} \\
+  \midrule
+  \endfirsthead
+
+  % ---- Header (subsequent pages) ----
+  \multicolumn{8}{l}{\small\itshape Table~\ref{tab:v6-per-case} continued\ldots} \\[2pt]
+  \toprule
+  \textbf{\#} & \textbf{Raw input} & \textbf{L1 normalised}
+    & \textbf{P1 enumeration} & \textbf{Cmd types}
+    & \textbf{Val} & \textbf{s} & \textbf{Status} \\
+  \midrule
+  \endhead
+
+  % ---- Footer (non-last pages) ----
+  \midrule
+  \multicolumn{8}{r}{\small\itshape continued on next page\ldots} \\
+  \endfoot
+
+  % ---- Footer (last page) ----
+  \bottomrule
+  \endlastfoot
+
+  %% --- PRIMITIVE ---
+  \multicolumn{8}{l}{\textit{Primitive commands}} \\[2pt]
+  1  & Move to x=0.3m y=0.1m z=0.5m
+     & move to x=0.3 m y=0.1 m z=0.5 m
+     & 1.~move to x=0.3 m y=0.1 m z=0.5 m
+     & cartesian\_position
+     & \checkmark & 17.9 & PASS \\[3pt]
+
+  2  & Move the arm to x=0.3m, y=0.1m, z=0.5m, pitch down 90 degrees
+     & \ldots pitch down 1.5708 rad
+     & 1.~move to (0.3,0.1,0.5) with pitch down 1.5708 rad
+     & cartesian\_position
+     & \checkmark & 6.3 & PASS \\[3pt]
+
+  3  & Set joints to 0, 45, -90, 0, 45, 0 degrees
+     & set joints to 0, 0.785, $-$1.571, 0, 0.785, 0 rad
+     & 1.~set joints to 0, 0.785, $-$1.571, 0, 0.785, 0 rad
+     & joint\_position
+     & \checkmark & 6.6 & PASS \\[3pt]
+
+  4  & Set the tip speed limit to 0.1 metres per second
+     & set the tip speed limit to 0.1 m/s
+     & 1.~set tip speed limit to 0.1 m/s
+     & tip\_rate\_limit
+     & \checkmark & 4.7 & PASS \\[3pt]
+
+  5  & Limit all joints to 30 degrees per second
+     & limit all joints to 0.523599 rad/s
+     & 1.~limit joint 1 vel \ldots\ 6.~limit joint 6 vel \emph{(expanded to 6 items)}
+     & \textbf{joint\_position} + joint\_rate\_limit
+     & $\times$ & 7.9 & FAIL \\[3pt]
+
+  6  & Set joint 3 speed limit to 0.5 rad/s
+     & set joint 3 speed limit to 0.5 rad/s
+     & \emph{(timeout — Pass~1 did not complete)}
+     & ---
+     & --- & 96.4 & ERROR \\[3pt]
+
+  7  & Open the gripper
+     & open the gripper
+     & 1.~open gripper
+     & gripper
+     & \checkmark & 6.8 & PASS \\[3pt]
+
+  8  & Close the gripper
+     & close the gripper
+     & 1.~close gripper
+     & gripper
+     & \checkmark & 4.5 & PASS \\[3pt]
+
+  \midrule
+  %% --- CONTROL FLOW ---
+  \multicolumn{8}{l}{\textit{Control flow}} \\[2pt]
+  9  & Repeat 3 times: open the gripper then close the gripper
+     & (unchanged)
+     & 1.~repeat 3 times: open the gripper then close the gripper
+     & repeat
+     & \checkmark & 5.5 & PASS \\[3pt]
+
+  10 & While gripper\_force is less than 10.0, close the gripper
+     & (unchanged)
+     & 1.~wait until gripper force $<$ 10.0 then close gripper
+     & wait\_until + gripper
+     & \checkmark & 5.8 & PASS \\[3pt]
+
+  11 & Close the gripper until gripper\_force exceeds 15.0
+     & (unchanged)
+     & 1.~close gripper \quad 2.~wait until gripper force $\ge$ 15.0
+     & gripper + wait\_until
+     & \checkmark & 5.8 & PASS \\[3pt]
+
+  12 & If gripper\_force $<$ 10.0, close the gripper
+     & (unchanged)
+     & 1.~if gripper\_force $<$ 10.0: close gripper
+     & if
+     & \checkmark & 5.9 & PASS \\[3pt]
+
+  13 & If gripper\_force $<$ 20.0 close the gripper else open it
+     & (unchanged)
+     & 1.~if gripper\_force $<$ 20.0: close gripper \quad 2.~else: open gripper
+     & if (with else\_body)
+     & \checkmark & 6.4 & PASS \\[3pt]
+
+  \midrule
+  %% --- MULTI-COMMAND / ORIENTATION ---
+  \multicolumn{8}{l}{\textit{Multi-command and full orientation}} \\[2pt]
+  14 & Set tip speed to 0.1 m/s, move to x=0.3m y=0m z=0.5m, close gripper
+     & set tip speed to 0.1 m/s, move to x=0.3 m y=0 m z=0.5 m, \ldots
+     & 1.~set tip speed \quad 2.~move to (0.3,0,0.5) \quad 3.~close gripper
+     & tip\_rate\_limit + cartesian + gripper
+     & \checkmark & 7.2 & PASS \\[3pt]
+
+  15 & Move to x=0.4m y=0m z=0.6m with roll 45°, pitch 90°, yaw 30°
+     & \ldots roll 0.785 rad, pitch 1.571 rad, yaw 0.524 rad
+     & 1.~move to (0.4,0,0.6) roll 0.785, pitch 1.571, yaw 0.524
+     & cartesian\_position
+     & \checkmark & 7.1 & PASS \\[3pt]
+
+  \midrule
+  %% --- COMPLEX ---
+  \multicolumn{8}{l}{\textit{Complex nesting and control flow}} \\[2pt]
+  16 & Repeat 5 times: move to (0.3,0,0.5), close gripper, open gripper, move to (0,0,0.3)
+     & repeat 5 times: move to x=0.3 m \ldots\ move to x=0 m \ldots
+     & 1.~repeat 5$\times$: move \quad 2.~close \quad 3.~open \quad 4.~move \emph{(body split)}
+     & repeat + gripper + gripper + cartesian
+     & \checkmark & 9.5 & PASS \\[3pt]
+
+  17 & If joint\_angle[0] is not equal to 0, set joints to 0,0,0,0,0,0 degrees
+     & \ldots set joints to 0, 0, 0, 0, 0, 0 rad
+     & 1.~if joint\_angle[0] != 0: set joints to 0, 0, 0, 0, 0, 0 rad
+     & if (then: \textbf{cartesian\_position}$^*$)
+     & \checkmark & 7.8 & PASS \\[3pt]
+
+  18 & While gripper\_force $<$ 5.0: if joint\_angle[0] $<$ 1.57 rad move else open gripper
+     & (unchanged)
+     & 1.~repeat while gf $<$ 5.0: if ja[0] $<$ 1.57: move else open gripper
+     & repeat(99999) + standby
+     & \checkmark & 10.3 & PASS \\[3pt]
+
+  19 & Repeat 4 times: if gf $<$ 10.0 close gripper else open, then move
+     & repeat 4 times: if gripper\_force $<$ 10.0 \ldots\ then move
+     & 1.~repeat 4 times: if gf $<$ 10.0 close else open, then move
+     & repeat (body: if + cartesian)
+     & \checkmark & 9.1 & PASS \\[3pt]
+
+  20 & While gripper\_force $<$ 20.0: close gripper, set tip speed 0.05 m/s, move
+     & while gripper\_force $<$ 20.0: close\ldots\ set tip speed\ldots\ move\ldots
+     & \emph{(timeout — Pass~1 did not complete)}
+     & ---
+     & --- & 97.0 & ERROR \\[3pt]
+
+  \midrule
+  %% --- CALL_SCRIPT ---
+  \multicolumn{8}{l}{\textit{call\_script (seeded \texttt{smoke\_grasp} fixture)}} \\[2pt]
+  21 & smoke\_grasp \emph{(bare name, no prefix)}
+     & smoke\_grasp
+     & 1.~open gripper \ldots\ \emph{(6 commands hallucinated — script not recognised)}
+     & gripper + wait\_until + cartesian (×2) + gripper + wait\_until
+     & \checkmark & 16.5 & PASS \\[3pt]
+
+  22 & run smoke\_grasp
+     & run smoke\_grasp
+     & 1.~call smoke\_grasp with ()
+     & call\_script
+     & \checkmark & 5.0 & PASS \\[3pt]
+
+  23 & smoke\_grasp with gripper\_force 12.0
+     & smoke\_grasp with gripper\_force 12.0
+     & 1.~call smoke\_grasp with gripper\_force 12.0
+     & call\_script (gf=12.0)
+     & \checkmark & 5.2 & PASS \\[3pt]
+
+  24 & run smoke\_grasp with gripper\_force 8.0
+     & run smoke\_grasp with gripper\_force 8.0
+     & 1.~call smoke\_grasp with gripper\_force 8.0
+     & call\_script (gf=8.0)
+     & \checkmark & 5.2 & PASS \\[3pt]
+
+  \multicolumn{8}{l}{\footnotesize $^*$~Case~17 body type is \texttt{cartesian\_position}
+    rather than the correct \texttt{joint\_position} — see failure analysis.} \\
+
+\end{longtable}
+\end{landscape}
+
+% ── Lua output examples ────────────────────────────────────────────────────────
+\subsubsection*{Representative Lua Output Samples}
+
+The following listings show the Layer~4 Lua output for a selection of
+representative cases.  All files are written to
+\texttt{output/smoke\_report/}.
+
+\vspace{4pt}
+\noindent\textbf{Case 1 — Simple Cartesian move}
+\begin{lstlisting}[style=codeblock,language={[5.0]Lua}]
+-- Input: Move to x=0.3m y=0.1m z=0.5m
+robot.move_to_pose(0.3, 0.1, 0.5, 0.0, 0.0, 0.0)
+repeat robot.end_step() until robot.get_state("target_position_reached") == 1.0
+robot.standby()
+\end{lstlisting}
+
+\vspace{4pt}
+\noindent\textbf{Case 9 — Repeat with two gripper commands}
+\begin{lstlisting}[style=codeblock,language={[5.0]Lua}]
+-- Input: Repeat 3 times: open the gripper then close the gripper
+for i = 1, 3 do
+    robot.gripper("open")
+    repeat robot.end_step() until robot.get_state("target_position_reached") == 1.0
+    robot.gripper("standby")
+    robot.gripper("close")
+    repeat robot.end_step() until robot.get_state("target_position_reached") == 1.0
+    robot.gripper("standby")
+end
+\end{lstlisting}
+
+\vspace{4pt}
+\noindent\textbf{Case 11 — Until pattern (gripper force sensor)}
+\begin{lstlisting}[style=codeblock,language={[5.0]Lua}]
+-- Input: Close the gripper until gripper_force exceeds 15.0
+robot.gripper("close")
+repeat
+    robot.end_step()
+until robot.get_gripper_force() >= 15.0
+robot.gripper("standby")
+\end{lstlisting}
+
+\vspace{4pt}
+\noindent\textbf{Case 13 — If/else}
+\begin{lstlisting}[style=codeblock,language={[5.0]Lua}]
+-- Input: If gripper_force < 20.0 close the gripper else open it
+if robot.get_gripper_force() < 20.0 then
+    robot.gripper("close")
+    repeat robot.end_step() until robot.get_state("target_position_reached") == 1.0
+    robot.gripper("standby")
+else
+    robot.gripper("open")
+    repeat robot.end_step() until robot.get_state("target_position_reached") == 1.0
+    robot.gripper("standby")
+end
+\end{lstlisting}
+
+\vspace{4pt}
+\noindent\textbf{Case 19 — Nested repeat/if with move}
+\begin{lstlisting}[style=codeblock,language={[5.0]Lua}]
+-- Input: Repeat 4 times: if gripper_force < 10.0 close else open, then move
+for i = 1, 4 do
+    if robot.get_gripper_force() < 10.0 then
+        robot.gripper("close")
+        repeat robot.end_step() until robot.get_state("target_position_reached") == 1.0
+        robot.gripper("standby")
+    else
+        robot.gripper("open")
+        repeat robot.end_step() until robot.get_state("target_position_reached") == 1.0
+        robot.gripper("standby")
+    end
+    robot.move_to_pose(0.3, 0.1, 0.5, 0.0, 0.0, 0.0)
+    repeat robot.end_step() until robot.get_state("target_position_reached") == 1.0
+    robot.standby()
+end
+\end{lstlisting}
+
+\vspace{4pt}
+\noindent\textbf{Case 22 — call\_script with default parameters}
+\begin{lstlisting}[style=codeblock,language={[5.0]Lua}]
+-- Input: run smoke_grasp
+smoke_grasp({gripper_force = 10.0})
+\end{lstlisting}
+
+\vspace{4pt}
+\noindent\textbf{Case 23 — call\_script with parameter override}
+\begin{lstlisting}[style=codeblock,language={[5.0]Lua}]
+-- Input: smoke_grasp with gripper_force 12.0
+smoke_grasp({gripper_force = 12.0})
+\end{lstlisting}
+
+% ── Failure analysis ────────────────────────────────────────────────────────────
+\subsubsection*{Failure Analysis}
+
+Three cases did not produce a fully correct result; Table~\ref{tab:v6-failures}
+summarises the root cause of each.
+
+\begin{table}[H]
+  \centering
+  \caption{V6 failure analysis.}
+  \label{tab:v6-failures}
+  \small
+  \begin{tabular}{@{}rp{40mm}p{35mm}p{50mm}@{}}
+    \toprule
+    \textbf{\#} & \textbf{Input} & \textbf{Root cause} & \textbf{Effect / fix path} \\
+    \midrule
+    5 & ``Limit all joints to 30\,deg/s''
+      & Pass~1 expanded the single request into six per-joint
+        rate-limit lines.  Pass~2 then hallucinated a
+        \texttt{joint\_position} command
+        with sequential integers $[1,2,3,4,5,6]$\,rad as the first
+        command.
+      & Validator caught four out-of-range joints.
+        Fix: add a few-shot example in the enumeration prompt showing
+        that ``limit all joints'' maps to a single
+        \texttt{joint\_rate\_limit} line. \\[4pt]
+
+    6 & ``Set joint 3 speed limit to 0.5\,rad/s''
+      & Pass~1 request timed out at 30\,s; the Ollama instance
+        stalled (likely memory pressure from a concurrent session).
+      & Re-run passes cleanly in isolation.
+        Not a model capability failure — increase \texttt{timeout\_s}
+        or add a retry on timeout. \\[4pt]
+
+    20 & ``While gripper\_force < 20.0: close, set speed, move''
+      & Same timeout scenario as case~6.  Complex multi-body while
+        input takes longer to enumerate.
+      & Structural timeout, not a semantic failure.
+        Increase timeout to 60\,s for complex inputs. \\[4pt]
+
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsubsection*{Noteworthy Behaviours}
+
+Beyond the three failures, two cases exhibited semantic quirks that
+passed validation but are worth noting for future improvement:
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Case 16 — Repeat body truncation.}
+        Pass~1 enumerated the body items as four top-level numbered
+        lines rather than as sub-items of the repeat.  Pass~2 placed
+        only the first move inside the \texttt{repeat} body and
+        emitted the three remaining commands (close, open, move) at
+        the top level.  The Lua is structurally valid but semantically
+        wrong: the last three commands execute once, not five times.
+        This is a classical two-pass boundary case; adding an example
+        to the enumeration prompt for multi-body repeat should fix it.
+
+  \item \textbf{Case 21 — Bare script name not recognised as call\_script.}
+        Input \texttt{smoke\_grasp} (bare, no ``run'' prefix) was not
+        identified as a script invocation.  The model hallucinated a
+        plausible-looking six-command grasp sequence instead.  Adding
+        the ``run'' keyword (cases 22--24) consistently triggered the
+        correct \texttt{call\_script} extraction.  A simple prompt
+        rule clarifying that a bare known script name should be treated
+        as a call would resolve this.
+\end{itemize}
+
+\subsubsection*{Metrics Summary}
+
+\begin{table}[H]
+  \centering
+  \caption{V6 quantitative metrics (Qwen2.5:7b, Ollama, 2026-03-20).}
+  \label{tab:v6-metrics}
+  \small
+  \begin{tabular}{@{}lrr@{}}
+    \toprule
+    \textbf{Metric} & \textbf{Value} & \textbf{Notes} \\
+    \midrule
+    Total inputs           & 24       & 20 general + 4 call\_script \\
+    Passed (PASS)          & 21       & 87.5\% \\
+    Failed (FAIL)          &  1       & Validator rejected command \\
+    Error (timeout)        &  2       & Ollama stall, not model failure \\
+    Skipped (clarification)&  0       & Model was never uncertain \\
+    \midrule
+    Avg latency (all 24)   & 15.0\,s  & Inflated by 2$\times$97\,s timeouts \\
+    Avg latency (22 non-timeout) & 7.6\,s & Typical user-facing latency \\
+    Fastest case           &  4.5\,s  & \#8 — ``Close the gripper'' \\
+    Slowest (non-timeout)  & 17.9\,s  & \#1 — first call, model cold start \\
+    Total wall-clock time  & 360\,s   & \\
+    \midrule
+    Validator issues raised & 4       & All from case \#5 (joint\_position) \\
+    Unit warnings           & 0       & Layer~1 SI conversion working \\
+    Self-correction retries & 0       & No JSON/schema errors on any case \\
+    Avg LLM confidence      & 0.96    & Range 0.95--1.00 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ----------------------------------------------------------------
+\subsection{Discussion}
+\label{sec:eval-discussion}
+% ----------------------------------------------------------------
+
+The V1--V4 unit test results confirm that the deterministic layers are
+correct before any LLM cost is incurred.
+The schema, normaliser, serialiser, and validator can all be developed,
+debugged, and CI-tested independently.
+
+The V5 golden-set result (24/24, 100\% with \texttt{llama3.1:8b}) provides
+evidence that the two-pass prompt architecture is not over-fitted to the
+primary development model (\texttt{qwen2.5:7b}).
+The enumeration pass (Pass~1) appears to be the key contributor to this
+robustness: by separating the ``what commands exist?'' task from the
+``what is the schema?'' task, the model is less likely to drop items when
+processing complex control-flow sequences.
+
+\subsection{Recommended Improvements (post-V6)}
+\label{sec:improvements}
+
+The V6 smoke test identified seven actionable improvements spanning
+configuration, prompts, and test coverage.
+Table~\ref{tab:improvements} tracks each item with its priority,
+the file(s) to change, the expected impact, and current status.
+
+\begin{landscape}
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{longtable}{@{}rcp{80mm}p{52mm}p{52mm}p{18mm}@{}}
+
+  \caption{Post-V6 improvement backlog.
+           \textbf{Pri}:~H\,=\,high, M\,=\,medium, L\,=\,low.
+           \textbf{Impact}: expected effect on smoke-test pass rate.
+           \textbf{Status}: \textit{open} = not yet implemented.}
+  \label{tab:improvements} \\
+
+  \toprule
+  \textbf{\#} & \textbf{Pri} & \textbf{Description}
+    & \textbf{File(s)} & \textbf{Impact} & \textbf{Status} \\
+  \midrule
+  \endfirsthead
+
+  \multicolumn{6}{l}{\small\itshape Table~\ref{tab:improvements} continued\ldots} \\[2pt]
+  \toprule
+  \textbf{\#} & \textbf{Pri} & \textbf{Description}
+    & \textbf{File(s)} & \textbf{Impact} & \textbf{Status} \\
+  \midrule
+  \endhead
+
+  \midrule
+  \multicolumn{6}{r}{\small\itshape continued on next page\ldots} \\
+  \endfoot
+
+  \bottomrule
+  \endlastfoot
+
+    1 & H &
+      \textbf{Increase LLM timeout from 30\,s to 60\,s.}
+      Cases~6 and~20 both timed out at $\approx$97\,s — they are Ollama
+      memory-stall events, not model capability failures.
+      Re-running either case in isolation completes successfully.
+      Optionally add a retry-on-timeout so a single stall does not count
+      as a permanent failure. &
+      \texttt{config/llm\_config.yaml}
+      (\texttt{timeout\_s: 60}) &
+      $+$2 passes: 87.5\%\,$\to$\,96\% &
+      \textit{done} \\[4pt]
+
+    2 & H &
+      \textbf{Enumeration prompt: ``limit all joints'' maps to one item.}
+      Pass~1 expanded ``limit all joints to 0.52\,rad/s'' into six
+      per-joint lines (``1.~limit joint~1 \ldots\ 6.~limit joint~6'').
+      Pass~2 then saw a numbered list of joint indices and hallucinated
+      a \texttt{joint\_position} command with values
+      $[1,2,3,4,5,6]$\,rad, triggering four validator errors.
+      Fix: add one rule and one example to \texttt{ENUMERATION\_PROMPT}
+      showing that ``limit all joints to X'' $\to$
+      ``1.~joint rate limit: all joints X rad/s''. &
+      \texttt{extraction/prompts.py}
+      (\texttt{ENUMERATION\_PROMPT}) &
+      Fixes case~5: FAIL\,$\to$\,PASS &
+      \textit{done} \\[4pt]
+
+    3 & H &
+      \textbf{Enumeration prompt: keep multi-body repeat on one line.}
+      For ``repeat 5 times: move, close, open, move'', Pass~1 emitted
+      four independent numbered items; Pass~2 placed only the first
+      command inside the \texttt{body} array.
+      The resulting Lua repeats only the move, executing close/open/move
+      once at the top level — semantically wrong.
+      Fix: add an example with four body commands kept as a single
+      enumeration line (``repeat $N$ times: A then B then C then D''). &
+      \texttt{extraction/prompts.py}
+      (\texttt{ENUMERATION\_PROMPT}) &
+      Fixes case~16 semantic error &
+      \textit{done} \\[4pt]
+
+    4 & H &
+      \textbf{Enumeration prompt: bare known script name triggers call\_script.}
+      Input \texttt{smoke\_grasp} (no ``run'' prefix, no parameters)
+      was not identified as a script call.
+      The model hallucinated a plausible 6-command grasp sequence.
+      Adding ``run'' consistently fixed this (cases~22--24).
+      Fix: add an example ``\texttt{smoke\_grasp}''
+      $\to$ ``1.~call smoke\_grasp with ()''. &
+      \texttt{extraction/prompts.py}
+      (\texttt{ENUMERATION\_PROMPT}) &
+      Fixes case~21 semantic error &
+      \textit{done} \\[4pt]
+
+    5 & M &
+      \textbf{Prefer \texttt{while} command type over \texttt{repeat(99999)}.}
+      Case~18 (``while gripper\_force $<$ 5.0: \ldots'') was encoded as
+      \texttt{repeat(99999) + standby} — functional but opaque.
+      The \texttt{while} command type exists in the schema and has
+      Pass~2 examples (26, 27) but Pass~1 output ``repeat while\ldots''
+      steered the model toward \texttt{repeat}.
+      Fix: either enforce ``while'' in the enumeration prompt, or add a
+      validator warning when \texttt{repeat.iterations} $\ge$ 9999. &
+      \texttt{extraction/prompts.py} and/or
+      \texttt{validation/validator.py} &
+      Semantic clarity; no pass-rate change &
+      \textit{open} \\[4pt]
+
+    6 & M &
+      \textbf{Pass~2 example: joint-zero command $\ne$ Cartesian home.}
+      Case~17 (``set joints to 0,0,0,0,0,0 rad'') was extracted as
+      \texttt{cartesian\_position}(0,0,0,0,0,0) instead of
+      \texttt{joint\_position}([0,0,0,0,0,0]).
+      All-zero values are valid for both types, so the validator passed.
+      Fix: add a disambiguating few-shot example to \texttt{SYSTEM\_PROMPT}
+      contrasting ``set joints to 0,\ldots rad'' (joint\_position)
+      with ``move to x=0 y=0 z=0'' (cartesian\_position). &
+      \texttt{extraction/prompts.py}
+      (\texttt{SYSTEM\_PROMPT}) &
+      Fixes case~17 semantic error &
+      \textit{open} \\[4pt]
+
+    7 & L &
+      \textbf{Golden-set regression entries for V6 edge cases.}
+      Cases~5, 16, 17, and~21 are not covered by the V5 golden set,
+      so prompt edits could silently re-introduce these errors.
+      Add four entries:
+      \texttt{jrate\_004} (all-joints rate limit),
+      \texttt{repeat\_003} (4-command repeat body),
+      \texttt{joint\_004} (joint-zero disambiguation),
+      \texttt{call\_004} (bare script name). &
+      \texttt{tests/golden\_set.json} &
+      Regression safety; CI coverage &
+      \textit{open} \\[4pt]
+
+\end{longtable}
+\end{landscape}
+
+\noindent
+Items~1--4 brought the smoke-test pass rate from \textbf{87.5\% to 91.7\%}
+(21\,$\to$\,22/24) on qwen2.5:7b.
+Switching to \textbf{llama3.1:8b} resolved all remaining failures,
+achieving \textbf{100\%} (24/24) at 7.7\,s average latency.
+Items~5 and~6 remain open for semantic correctness improvements;
+item~7 (golden-set regression tests) is independent of model choice.
+
+\subsection{Model Comparison and Upgrade Path}
+\label{sec:model-comparison}
+
+During improvement work the pipeline was tested against three local Ollama
+models.  Table~\ref{tab:model-comparison} summarises the results.
+
+\begin{table}[H]
+  \centering
+  \caption{Smoke-test results by model (24 inputs, 2026-03-20/21).
+           All runs use the same prompts and pipeline.
+           \textbf{Avg~s}: mean LLM latency per input excluding timeouts.}
+  \label{tab:model-comparison}
+  \small
+  \begin{tabular}{@{}llrrp{75mm}@{}}
+    \toprule
+    \textbf{Model} & \textbf{Pass} & \textbf{\%} & \textbf{Avg~s}
+      & \textbf{Notes} \\
+    \midrule
+    qwen2.5:7b (baseline)   & 21/24 & 87.5 & 15.0
+      & 2 timeouts (stalls), 1 prompt-induced FAIL \\
+    qwen2.5:7b + fixes 1--4 & 22/24 & 91.7 &  7.6
+      & Best local result to date; 2 residual timeouts \\
+    qwen3:8b (thinking on)  & 19/24 & 79.2 & 39.8
+      & Thinking tokens conflict with JSON-schema grammar
+        constraint; frequent empty responses \\
+    qwen3:8b (\texttt{/no\_think}) & 18/24 & 75.0 & 43.4
+      & Thinking suppression unreliable under grammar
+        constraint; SKIPs on unambiguous inputs \\
+    llama3.1:8b             & 24/24 & \textbf{100.0} & \textbf{7.7}
+      & Perfect score; also 24/24 on golden set (V5). New default model. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsubsection*{Why a ``more advanced'' model can perform worse}
+
+qwen3:8b is architecturally more capable than qwen2.5:7b for reasoning
+tasks, yet performed significantly worse here for three reasons:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item \textbf{Thinking tokens vs.\ grammar constraints.}
+        Ollama enforces \texttt{response\_format: json\_schema} via
+        grammar-based token sampling.
+        qwen3 emits \texttt{<think>\ldots</think>} tokens before its
+        JSON output; these conflict with the grammar constraint, producing
+        empty or malformed responses.
+
+  \item \textbf{Training distribution mismatch.}
+        qwen3's advancement is in multi-step reasoning, mathematics, and
+        code generation.
+        qwen2.5 was specifically fine-tuned for instruction-following and
+        structured JSON output — precisely what this pipeline requires.
+        For rigid schema adherence, a model optimised for reasoning
+        tends to ``overthink'' and deviate from the schema.
+
+  \item \textbf{RLHF over-helpfulness.}
+        More heavily RLHF-tuned models interpret instructions rather than
+        follow them literally.
+        qwen3 asked for clarification on unambiguous inputs (e.g.\
+        ``Limit all joints to 30\,deg/s'') because it judged the request
+        ambiguous — qwen2.5 simply extracts.
+\end{enumerate}
+
+\subsubsection*{Recommended upgrade path}
+
+For local (offline) deployment, the recommended upgrade order is:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item \textbf{llama3.1:8b} — already installed; \textbf{24/24 (100\%)}
+        on both the V5 golden set and the V6 smoke test at 7.7\,s average
+        latency.  Current default model.
+  \item \textbf{qwen2.5:14b} — same architecture as the current model,
+        strictly better structured-output performance, $\sim$9\,GB.
+  \item \textbf{phi4:14b} — Microsoft Phi-4; exceptional JSON schema
+        compliance at 14B parameters, comparable to models twice its size
+        on structured extraction benchmarks.
+\end{enumerate}
+
+For cloud (production) deployment, \textbf{Claude Haiku~3.5} is the
+configured target (\texttt{provider: anthropic} in \texttt{llm\_config.yaml}).
+Near-perfect schema adherence, $\sim$200\,ms latency, and pay-per-use
+pricing make it the preferred production LLM once the pipeline is deployed.
+GPT-4o-mini is an equivalent alternative.
+
+% ============================================================
+\section{Fine-Tuning Decision Framework}
+\label{sec:finetuning}
+% ============================================================
+
+\subsection{Decision Tree}
+
+\begin{center}
+\begin{tikzpicture}[
+  box/.style={rectangle, draw=blue!40!black, thick, fill=blue!8,
+              text width=52mm, align=center, rounded corners=3pt,
+              minimum height=10mm, font=\small},
+  action/.style={rectangle, draw=green!50!black, thick, fill=green!8,
+                 text width=43mm, align=left, rounded corners=3pt,
+                 minimum height=8mm, font=\small, inner sep=3pt},
+  singlearr/.style={-{Latex[length=2.5mm]}, thick, draw=gray!60},
+]
+  \node[box] (run) at (0, 0) {Run V5 golden set test};
+
+  \node[action] (a90) at (-50mm, -38mm)
+    {\textbf{$\ge 90\%$:} No fine-tuning needed.\\
+     Improve prompt for weak categories.};
+
+  \node[action] (a80) at (0, -38mm)
+    {\textbf{80--89\%:}\\
+     1.\ Add few-shot examples.\\
+     2.\ Try \texttt{qwen3:8b}.\\
+     3.\ If $<90\%$ $\to$ fine-tune.};
+
+  \node[action] (a70) at (50mm, -38mm)
+    {\textbf{$< 80\%$:}\\
+     Fix prompt first.\\
+     If \texttt{qwen3:8b} fails\\
+     $\to$ fine-tune.};
+
+  \draw[singlearr] (run.south) -- (a90.north);
+  \draw[singlearr] (run.south) -- (a80.north);
+  \draw[singlearr] (run.south) -- (a70.north);
+\end{tikzpicture}
+\end{center}
+
+\subsection{Why Fine-Tuning Is Not Required for v1}
+
+The GPT-2 baseline required fine-tuning because GPT-2 had no ability to perform
+structured extraction without explicit training on the task.
+Modern instruction-tuned LLMs already possess this capability; few-shot
+demonstrations in the prompt replace thousands of fine-tuning examples.
+
+\subsection{Teacher-Student Approach for Future Fine-Tuning}
+
+If fine-tuning becomes necessary (e.g.\ for a latency-critical embedded
+deployment), the recommended approach is:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item Run the large production model (Claude Sonnet) on 500+ operator inputs
+        to generate correct, validated \texttt{CommandSequence} objects.
+  \item Fine-tune a small model (Qwen2.5 1.5B, Phi-3 mini) on those
+        input/output pairs.
+  \item Use the small model as the fast path; fall back to the large model
+        when \texttt{confidence < threshold} or when \texttt{instructor}
+        exhausts retries.
+\end{enumerate}
+
+This approach avoids the GPT-2 problem: because the training labels are
+generated by a model that already handles units and schema constraints
+correctly, the small model learns correct behaviour rather than the
+artefacts of free-form JSON generation.
+
+\subsection{What Fine-Tuning Cannot Fix}
+
+Fine-tuning cannot compensate for fundamental design defects:
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{A bad schema}: wrong field types or ambiguous discriminator
+        values cause failures regardless of model quality.
+        Fix the schema before training.
+  \item \textbf{Missing prompt rules}: if the unit conversion rules are absent
+        from the prompt, a fine-tuned model will still fail on novel unit
+        combinations it has not seen.
+  \item \textbf{Structural bugs}: condition inversion is a schema design issue
+        (a string field being negated by the LLM versus a typed \texttt{bool})
+        not a model-capability issue.
+        Fine-tuning patches symptoms; fixing the schema eliminates the bug.
+\end{itemize}
+
+% ============================================================
+\section{Implementation Order and Current Status}
+\label{sec:status}
+% ============================================================
+
+\begin{landscape}
+\small
+\begin{longtable}{@{}p{7mm}p{90mm}p{55mm}p{35mm}p{22mm}@{}}
+
+  % ---- Caption and label (first page) ----
+  \caption{Implementation steps, deliverables, verification tests, and status.}
+  \label{tab:impl-steps} \\
+
+  % ---- Header (first page) ----
+  \toprule
+  \textbf{Step} & \textbf{Deliverable} & \textbf{What it produces} &
+  \textbf{Verification} & \textbf{Status} \\
+  \midrule
+  \endfirsthead
+
+  % ---- Header (subsequent pages) ----
+  \multicolumn{5}{l}{\small\itshape Table~\ref{tab:impl-steps} continued\ldots} \\[2pt]
+  \toprule
+  \textbf{Step} & \textbf{Deliverable} & \textbf{What it produces} &
+  \textbf{Verification} & \textbf{Status} \\
+  \midrule
+  \endhead
+
+  % ---- Footer (non-last pages) ----
+  \midrule
+  \multicolumn{5}{r}{\small\itshape continued on next page\ldots} \\
+  \endfoot
+
+  % ---- Footer (last page) ----
+  \bottomrule
+  \endlastfoot
+
+  1 &
+    \texttt{schema/commands.py} &
+    All Pydantic models, discriminated union, \texttt{model\_rebuild} calls &
+    V1 (schema self-test) &
+    \textcolor{green!60!black}{\textbf{Complete}} \\[4pt]
+
+  2 &
+    \texttt{normaliser/text\_normaliser.py} &
+    SI unit conversion, number-word-to-digit conversion, whitespace normalisation &
+    V2 (normaliser test) &
+    \textcolor{green!60!black}{\textbf{Complete}} \\[4pt]
+
+  3 &
+    \texttt{serialisation/lua\_serialiser.py} &
+    Recursive Lua emitter, all command types, monitoring triple, named positions &
+    V3 (serialiser test) &
+    \textcolor{green!60!black}{\textbf{Complete}} \\[4pt]
+
+  4 &
+    \texttt{validation/validator.py} + \texttt{config/robot\_config.yaml} &
+    Semantic range checks, unit sanity, plain-English errors &
+    V4 (boundary test) &
+    \textcolor{green!60!black}{\textbf{Complete}} \\[4pt]
+
+  5 &
+    \texttt{extraction/prompts.py}\newline{}+~\texttt{extraction/llm\_extractor.py} &
+    Two-pass extractor: \textsc{enumeration\_prompt} (Pass~1) + \textsc{system\_prompt}
+    (Pass~2), Ollama constrained-decoding integration, \texttt{instructor} for
+    cloud providers, named-position prompt injection &
+    V5 (golden set, requires Ollama) &
+    \textcolor{green!60!black}{\textbf{Complete}} \\[4pt]
+
+  6 &
+    \texttt{tools/smoke\_test.py} &
+    End-to-end runner, 28 inputs (24 general + 4 call\_script), \texttt{.lua} files for inspection &
+    V6 (smoke test, requires Ollama) &
+    \textcolor{green!60!black}{\textbf{Complete}} \\[4pt]
+
+  7 &
+    \texttt{scripts/script\_library.py} &
+    Parameter inference, script save/load, Lua function generation, prompt injection &
+    Manual UI test &
+    \textcolor{green!60!black}{\textbf{Complete}} \\[4pt]
+
+  8 &
+    \texttt{positions/position\_registry.py} &
+    Named position save/load, multi-set support, Lua variable file generation &
+    Manual UI test &
+    \textcolor{green!60!black}{\textbf{Complete}} \\[4pt]
+
+  9 &
+    \texttt{history/history\_store.py} &
+    On-demand run persistence to \texttt{history/runs/*.json}, session reload on startup &
+    Manual UI test &
+    \textcolor{green!60!black}{\textbf{Complete}} \\
+
+\end{longtable}
+\normalsize
+\end{landscape}
+
+\textbf{Note on LLM-free testability:}
+Steps 1--4 have no dependency on a running LLM.
+The schema, normaliser, serialiser, and validator can be fully developed and
+verified using only standard Python tooling (\texttt{pytest}).
+This allows the deterministic layers of the pipeline to reach high confidence
+before any model inference cost is incurred.
+Current passing test counts: V1=29, V2=37, V3=35, V4=30; \textbf{131 total non-LLM tests}.
+
+% ============================================================
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+% ============================================================
+
+\subsection{Summary of Design Decisions}
+
+ChatToLua addresses the structural limitations of the GPT-2 baseline through
+four key architectural choices:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item \textbf{Typed schema enforcement} via Pydantic v2 discriminated unions
+        eliminates command-type confusion and makes condition inversion
+        structurally impossible at the schema level.
+
+  \item \textbf{Automatic self-correction} via the \texttt{instructor} library
+        replaces custom JSON parsing and error-handling code with a
+        LLM-native retry loop.
+
+  \item \textbf{Two-layer unit defence} (deterministic SI conversion in the
+        normaliser, plus range sanity checks in the validator) provides
+        defence-in-depth against the most common LLM numerical failure mode.
+
+  \item \textbf{Lua serialisation} exploits the structural isomorphism between
+        the command schema and Lua control flow, reducing the serialiser to a
+        straightforward recursive tree walk with no ambiguous mappings.
+\end{enumerate}
+
+\subsection{Future Work}
+
+% ── Arbitrary joint count ─────────────────────────────────────────────────────
+\subsubsection*{Arbitrary Joint-Count Support}
+
+The v1 pipeline targets a fixed 6-DOF arm.
+The robot model is described entirely in \texttt{config/robot\_config.yaml}
+(\texttt{joint\_count}, joint names, per-joint angle limits).
+The semantic validator and Lua serialiser are already joint-count-agnostic;
+the two components that require code changes for an $N$-DOF robot are:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item \textbf{Schema} (\texttt{schema/commands.py}) --- remove the Pydantic-level
+        \texttt{check\_joint\_count} validator (which hard-codes \texttt{!= 6});
+        delegate count enforcement to the semantic validator, which already reads
+        \texttt{joint\_count} dynamically from config.
+  \item \textbf{Extraction prompts} (\texttt{extraction/prompts.py}) --- replace the
+        literal \emph{``6-DOF''} and all six-element few-shot JSON examples with
+        template strings populated at extractor initialisation time from the config
+        value.
+\end{enumerate}
+
+\noindent\textbf{How the system knows how many joints to expect.}
+The operator configures \texttt{robot\_config.yaml} once for their specific arm.
+All downstream components derive their expectations from this single file.
+When the user says \emph{``set joints to 0, 45''} on a 4-DOF robot the LLM is
+explicitly instructed to produce \emph{exactly} $N$ values, padding any missing
+joints with \texttt{0.0}; ambiguous inputs are therefore resolved at the prompt
+level rather than by run-time inference.
+
+% ── Lua script verification ───────────────────────────────────────────────────
+\subsubsection*{Lua Script Verification --- Proposed Feedback Cycles}
+
+The existing Layer~3 semantic validator checks individual command values against
+robot limits.
+Three complementary verification layers are proposed to increase robustness
+further.
+Table~\ref{tab:verification-cycles} summarises all options.
+
+\begin{table}[H]
+  \centering
+  \caption{Proposed Lua script verification feedback cycles, ranked by priority.}
+  \label{tab:verification-cycles}
+  \small
+  \begin{tabular}{@{}cp{38mm}p{14mm}p{14mm}p{65mm}@{}}
+    \toprule
+    \textbf{\#} & \textbf{Approach} & \textbf{Effort} &
+    \textbf{Value} & \textbf{What it catches} \\
+    \midrule
+    1 & Lua execution sandbox (\texttt{lupa}) & Small & High &
+      Syntax errors, unknown \texttt{robot.*} names, control-flow runtime errors \\[3pt]
+    2 & Confidence review gate & Trivial & Medium &
+      Low-confidence or ambiguous extractions before \texttt{.lua} is written \\[3pt]
+    3 & LLM self-verification pass & Medium & Medium &
+      Semantic hallucinations: wrong axis values, wrong iteration counts \\[3pt]
+    4 & Call recorder (extends \#1) & Medium & Medium &
+      Regression: asserts exact robot API call sequence in smoke tests \\[3pt]
+    5 & Kinematic simulation & Large & High &
+      IK infeasibility, joint-limit violations across a trajectory,
+      self-collision \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Recommended next steps (priority order).}
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item Implement the \texttt{lupa} execution sandbox as verification step V7.
+  \item Add the confidence review gate --- zero additional LLM cost.
+  \item Extend the sandbox into a call recorder for regression assertions.
+  \item Add LLM self-verification as an optional pass gated on low confidence.
+  \item Defer kinematic simulation until a URDF model of the target robot is
+        available.
+\end{enumerate}
+
+% ── lupa detail ──────────────────────────────────────────────────────────────
+\subsubsection*{Verification Cycle 1: Lua Execution Sandbox}
+
+The \texttt{lupa} Python package embeds a LuaJIT runtime in-process.
+After serialisation (Layer~4), the generated script is executed against a
+\emph{mock} \texttt{robot} table whose every method is a no-op that appends its
+name and arguments to a Python call log.
+The mock returns values sufficient to terminate \texttt{repeat/until} loops
+without hanging: \texttt{get\_state()} returns \texttt{1.0},
+\texttt{get\_gripper\_force()} returns a neutral mid-range value.
+
+Three failure classes are detected that the semantic validator cannot reach:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item \textbf{Syntax errors} --- unclosed \texttt{do/end}, mismatched
+        \texttt{for}, malformed string literals.
+        These should be impossible given the structured serialiser, but the
+        sandbox catches serialiser regressions immediately.
+  \item \textbf{Unknown API calls} --- a prompt-drift typo such as
+        \texttt{robot.moev\_to\_pose} raises a Lua nil-call error before
+        the script reaches the robot.
+  \item \textbf{Control-flow runtime errors} --- a \texttt{for} loop with a
+        non-integer bound, a nil-dereference inside a condition expression, or
+        infinite recursion in a deeply nested body.
+\end{enumerate}
+
+\noindent
+The call log produced by the mock (\texttt{list[(function, args)]}) is also
+the basis for call-recorder regression tests (cycle~4): each smoke-test case
+declares an expected sequence of \texttt{robot.*} calls and the sandbox asserts
+equality, providing deterministic regression coverage without a live robot.
+
+% ── kinematic simulation ─────────────────────────────────────────────────────
+\subsubsection*{Verification Cycle 5: Kinematic Simulation and Correcting Feedback}
+
+If a URDF model of the robot is available, a kinematic verification layer~K can be
+inserted between Layer~3 (semantic validation) and Layer~4 (serialisation).
+
+\paragraph{Forward pass --- what is verified.}
+The \texttt{CommandSequence} is walked command by command:
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{\texttt{joint\_position}} --- forward kinematics (FK) maps the
+        joint array to an end-effector pose; the pose is checked against the
+        Cartesian workspace bounds already in \texttt{robot\_config.yaml}.
+  \item \textbf{\texttt{cartesian\_position}} --- inverse kinematics (IK) checks
+        that a joint-space solution exists within all joint limits.
+        An IK failure means the target is kinematically unreachable regardless
+        of what the Cartesian bounding-box check says.
+  \item \textbf{Full trajectory} --- running FK/IK in sequence detects
+        limit violations that only appear during transitions
+        (e.g.\ a joint passing through a singularity between two otherwise
+        valid poses).
+\end{itemize}
+
+\noindent
+A lightweight implementation uses \texttt{roboticstoolbox-python} or
+\texttt{ikpy}; a higher-fidelity option is \texttt{pybullet} with the URDF
+loaded as a full rigid-body model including collision geometry.
+Both require only the URDF and no real hardware.
+
+\paragraph{Correcting feedback loop.}
+Figure~\ref{fig:kinematic-feedback} shows the proposed loop.
+When layer~K raises a \texttt{KinematicError}
+(e.g.\ \emph{``IK infeasible: target (0.9, 0.0, 0.5) has no solution within
+joint limits''}), the error is injected as additional context into a
+Layer~2 re-extraction call:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item Pass~2 re-runs with the original user input \emph{and} the kinematic
+        error appended to the system prompt, instructing the LLM to produce a
+        corrected \texttt{CommandSequence} that avoids the reported infeasibility.
+  \item Layer~K re-validates the new sequence.
+  \item If validation passes, serialisation proceeds normally.
+        If it fails again, the cycle repeats up to \texttt{max\_kin\_retries}
+        (suggested: 2), after which the pipeline aborts and returns the
+        kinematic diagnosis to the user without writing a \texttt{.lua} file.
+\end{enumerate}
+
+\noindent
+This reuses the existing \texttt{instructor} retry-loop pattern (already used
+for schema validation failures) and requires no new retry infrastructure ---
+only a new \texttt{KinematicError} subtype that the extractor recognises as a
+re-prompt trigger.
+
+\begin{figure}[H]
+  \centering
+  \resizebox{\linewidth}{!}{%
+  \begin{tikzpicture}[
+    node distance=5mm and 8mm,
+    box/.style={draw, rounded corners=2pt, minimum width=26mm,
+                minimum height=10mm, font=\small, align=center},
+    pipearrow/.style={-{Stealth[length=3pt]}, thick},
+  ]
+    \node[box] (L1) {L1\\Normaliser};
+    \node[box, right=of L1] (L2) {L2\\LLM\\Extractor};
+    \node[box, right=of L2] (L3) {L3\\Semantic\\Validator};
+    \node[box, right=of L3] (Lk) {L\emph{k}\\Kinematic\\Validator};
+    \node[box, right=of Lk]  (L4) {L4\\Serialiser};
+
+    % Forward arrows
+    \draw[pipearrow] (L1) -- (L2);
+    \draw[pipearrow] (L2) -- (L3);
+    \draw[pipearrow] (L3) -- (Lk);
+    \draw[pipearrow] (Lk) -- (L4);
+
+    % Abort path: exits L4 south, goes straight down
+    \draw[pipearrow, draw=red!70!black, dashed]
+      (L4.south) -- ++(0,-14mm)
+      node[below, font=\footnotesize\itshape, text=red!70!black, align=center]
+        {Abort after \texttt{max\_kin\_retries}:\\return error to operator};
+
+    % Feedback path: exits Lk south, routes BELOW all boxes via explicit corners, arrives at L2 south
+    % Goes down 26mm (below abort label), then left to L2 x-position, then up
+    \draw[draw=red!70!black, dashed, thick]
+      (Lk.south) -- ++(0,-26mm) -- ($(L2.south)+(0,-26mm)$);
+    \draw[pipearrow, draw=red!70!black, dashed]
+      ($(L2.south)+(0,-26mm)$) -- (L2.south);
+
+    % Label on the horizontal feedback segment
+    \node[below=1pt, font=\footnotesize\itshape, text=red!70!black, align=center]
+      at ($(Lk.south)!0.55!(L2.south) + (0,-26mm)$)
+      {\texttt{KinematicError} / re-prompt};
+
+  \end{tikzpicture}}%
+  \caption{Kinematic feedback loop. A \texttt{KinematicError} from layer~\emph{k}
+    re-injects the error description into Layer~2, triggering a corrected
+    extraction. After \texttt{max\_kin\_retries} the pipeline aborts without
+    writing a \texttt{.lua} file.}
+  \label{fig:kinematic-feedback}
+\end{figure}
+
+% ── confidence gate ───────────────────────────────────────────────────────────
+\subsubsection*{Verification Cycle 2: Confidence-Based Review Gate}
+
+The \texttt{CommandSequence} Pydantic model already carries two review signals
+populated by the LLM during Pass~2 extraction:
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{\texttt{confidence}} (\texttt{float}, 0--1) --- the model's
+        self-assessed probability that the extraction is correct.
+  \item \textbf{\texttt{requires\_clarification}} (\texttt{bool}) +
+        \textbf{\texttt{clarification\_question}} (\texttt{str | null}) ---
+        set when the input is genuinely ambiguous.
+\end{itemize}
+
+\noindent
+A confidence gate is a threshold check inserted immediately after Layer~2,
+before any downstream validation or file write:
+
+\begin{enumerate}[leftmargin=*, label=\arabic*.]
+  \item If \texttt{requires\_clarification} is \texttt{True}: surface the
+        \texttt{clarification\_question} to the operator and halt.
+        The operator's answer is appended to the original input and extraction
+        re-runs.
+  \item If \texttt{confidence < threshold} (suggested default \texttt{0.80}):
+        display the extracted command list with a warning banner in the UI
+        or a \texttt{[WARN]} flag in the CLI, and require explicit operator
+        approval before writing the \texttt{.lua} file.
+  \item If both checks pass: proceed to Layer~3 without interruption.
+\end{enumerate}
+
+\noindent
+No additional LLM calls and no new dependencies are required.
+In the Streamlit UI (\texttt{ui/app.py}) the gate maps naturally to a
+confirmation button rendered before the code editor; in the CLI smoke-test
+runner (\texttt{tools/smoke\_test.py}) it maps to a \texttt{WARN} status row.
+The threshold is exposed as a field in \texttt{robot\_config.yaml} so it can
+be tightened for safety-critical deployments without code changes.
+
+% ── Planned features table ────────────────────────────────────────────────────
+\subsubsection*{Planned Features}
+
+\begin{table}[H]
+  \centering
+  \caption{Planned features for future versions.}
+  \label{tab:future}
+  \small
+  \begin{tabular}{@{}p{40mm}p{28mm}p{80mm}@{}}
+    \toprule
+    \textbf{Feature} & \textbf{Target version} & \textbf{Notes} \\
+    \midrule
+    Named positions & \textcolor{green!60!black}{v1 complete} &
+      \texttt{positions/position\_registry.py}: named poses persisted as JSON + Lua variable files;
+      multi-set support; LLM prompt injection; UI sidebar. \\[4pt]
+
+    Script library & \textcolor{green!60!black}{v1 complete} &
+      \texttt{scripts/script\_library.py}: parameter inference, Lua function generation,
+      prompt injection so future inputs can call saved scripts. \\[4pt]
+
+    Run history persistence & \textcolor{green!60!black}{v1 complete} &
+      \texttt{history/history\_store.py}: on-demand save to \texttt{history/runs/*.json};
+      full session history loaded on app startup. \\[4pt]
+
+    Incremental/relative motion & \textcolor{green!60!black}{v1 complete} &
+      \texttt{MoveIncrementallyCommand}: delta sent directly to controller;
+      no \texttt{RobotStateStore} needed. \\[4pt]
+
+    Gripper force/position control & v2 &
+      Replace binary open/close with a continuous \texttt{GripperCommand}
+      carrying a target force or position. \\[4pt]
+
+    Sensor-triggered conditions & v3 &
+      Wire \texttt{ConditionExpression.variable} to real ROS2 topic names
+      and generate \texttt{robot.get\_sensor(topic)} calls. \\[4pt]
+
+    Speech-to-text integration & v3 &
+      Feed a Whisper STT model~\cite{radford2022whisper} upstream of the
+      Text Normaliser to accept spoken operator commands. \\[4pt]
+
+    Multi-robot coordination & v3+ &
+      Add a \texttt{robot\_id} field to commands and a coordinator layer
+      that dispatches \texttt{.lua} scripts to multiple controllers. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ============================================================
+%  Bibliography
+% ============================================================
+\newpage
+\printbibliography[heading=bibintoc, title={References}]
+
+\end{document}

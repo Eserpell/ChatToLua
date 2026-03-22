@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Robot Script Editor</title>
+<style>
+/* ── Modulus Robotics brand ──────────────────────────────── */
+:root {
+  --bg:       #08080e;
+  --surface:  #10101a;
+  --border:   #1c1c2e;
+  --cyan:     #00e5ff;
+  --purple:   #8b5cf6;
+  --text:     #e2e8f0;
+  --muted:    #4a5568;
+  --hi-bg:    rgba(0,229,255,.08);
+  --hi-border:rgba(0,229,255,.3);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 100%; background: var(--bg); font-family: 'Consolas','Courier New',monospace; }
+
+#wrap { position: relative; width: 100%; }
+
+#editor {
+  display: block;
+  width: 100%;
+  min-height: 440px;
+  padding: 12px 16px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.65;
+  resize: vertical;
+  outline: none;
+  caret-color: var(--cyan);
+  tab-size: 2;
+  white-space: pre;
+  overflow-x: auto;
+  overflow-y: auto;
+  transition: border-color .15s;
+}
+#editor:focus {
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 2px rgba(0,229,255,.12);
+}
+
+/* ── Autocomplete dropdown ── */
+#sug {
+  display: none;
+  position: absolute;
+  left: 16px;
+  z-index: 999;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  min-width: 340px;
+  max-height: 240px;
+  overflow-y: auto;
+  box-shadow: 0 8px 24px rgba(0,0,0,.7), 0 0 0 1px rgba(0,229,255,.06);
+}
+.si {
+  padding: 6px 14px;
+  cursor: pointer;
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  color: var(--text);
+  font-size: 13px;
+  border-left: 2px solid transparent;
+  transition: background .1s, border-color .1s;
+}
+.si:hover, .si.hi {
+  background: var(--hi-bg);
+  border-left-color: var(--cyan);
+}
+.sl { font-weight: 700; color: var(--cyan); }
+.sd { color: var(--muted); font-size: 12px; }
+
+/* ── Status / hint bars ── */
+#status {
+  font-size: 11px;
+  color: var(--cyan);
+  padding: 3px 16px 4px;
+  letter-spacing: .04em;
+  opacity: .7;
+}
+#hint {
+  padding: 4px 16px 2px;
+  font-size: 11px;
+  color: var(--muted);
+  min-height: 18px;
+}
+#choices {
+  padding: 2px 16px;
+  font-size: 11px;
+  color: var(--purple);
+  min-height: 16px;
+}
+
+/* ── Scrollbar ── */
+* { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+</style>
+</head>
+<body>
+
+<div id="status">Editor ready — click here then type</div>
+<div id="wrap">
+  <textarea id="editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+  <div id="sug"></div>
+</div>
+<div id="hint"></div>
+<div id="choices"></div>
+
+<script>
+// ── Streamlit ─────────────────────────────────────────────────────────────
+function up(msg)   { window.parent.postMessage(msg, "*"); }
+function ready()   { up({ type:"streamlit:componentReady", apiVersion:1 }); }
+function height(h) { up({ type:"streamlit:setFrameHeight", height:h }); }
+function emit(v)   { up({ type:"streamlit:setComponentValue", value:v, dataType:"json" }); }
+
+// Signal ready immediately — no waiting for external resources
+ready();
+height(506);
+
+// ── Snippet data ──────────────────────────────────────────────────────────
+// Tab stops: ⟨default⟩ for text, ⟨opt1|opt2|opt3⟩ for choices
+const S = '\u27E8', E = '\u27E9';   // ⟨ ⟩
+
+const SNIPS = [
+  { label:"Move",
+    detail:"Move to x X y Y z Z.",
+    tpl:`Move to x ${S}0.0${E} y ${S}0.0${E} z ${S}0.0${E}.` },
+  { label:"Move + orientation",
+    detail:"Move to x X y Y z Z roll R pitch P yaw W.",
+    tpl:`Move to x ${S}0.0${E} y ${S}0.0${E} z ${S}0.0${E} roll ${S}0${E} ${S}degrees|rad${E} pitch ${S}0${E} ${S}degrees|rad${E} yaw ${S}0${E} ${S}degrees|rad${E}.` },
+  { label:"Open gripper",
+    detail:"Open the gripper.",
+    tpl:"Open the gripper." },
+  { label:"Close gripper",
+    detail:"Close the gripper.",
+    tpl:"Close the gripper." },
+  { label:"Set tip speed",
+    detail:"Set tip speed to V m/s.",
+    tpl:`Set tip speed to ${S}0.1${E} m/s.` },
+  { label:"Set joint speed",
+    detail:"Set joint N speed to V rad/s.",
+    tpl:`Set joint ${S}1|2|3|4|5|6${E} speed to ${S}0.5${E} rad/s.` },
+  { label:"Repeat",
+    detail:"Repeat N times: ...",
+    tpl:`Repeat ${S}3${E} times:\n  - ${S}Open the gripper.${E}` },
+  { label:"While",
+    detail:"While [sensor] is [op] V [unit]: ...",
+    tpl:`While ${S}gripper force|gripper state|joint 1 angle|joint 2 angle|joint 3 angle${E} is ${S}above|below|equal to|at least|at most${E} ${S}10${E} ${S}N|rad|${E}:\n  - ${S}Open the gripper.${E}` },
+  { label:"If",
+    detail:"If [sensor] is [op] V [unit]: ...",
+    tpl:`If ${S}gripper force|gripper state|joint 1 angle|joint 2 angle|joint 3 angle${E} is ${S}above|below|equal to|at least|at most${E} ${S}10${E} ${S}N|rad|${E}:\n  - ${S}Open the gripper.${E}` },
+  { label:"If / Otherwise",
+    detail:"If ... Otherwise: ...",
+    tpl:`If ${S}gripper force|gripper state|joint 1 angle|joint 2 angle|joint 3 angle${E} is ${S}above|below|equal to|at least|at most${E} ${S}10${E} ${S}N|rad|${E}:\n  - ${S}Open the gripper.${E}\nOtherwise:\n  - ${S}Close the gripper.${E}` },
+];
+
+// ── DOM ───────────────────────────────────────────────────────────────────
+const ta      = document.getElementById("editor");
+const sugBox  = document.getElementById("sug");
+const hintEl  = document.getElementById("hint");
+const choiceEl= document.getElementById("choices");
+
+let sugActive = 0;    // highlighted row index
+
+// ── Autocomplete helpers ──────────────────────────────────────────────────
+function linePrefix() {
+  const v = ta.value, p = ta.selectionStart;
+  const ls = v.lastIndexOf('\n', p-1) + 1;
+  return v.slice(ls, p).replace(/^\s*-\s*/, '').trimStart();
+}
+
+function matching(pfx) {
+  if (!pfx) return [];
+  const lc = pfx.toLowerCase();
+  return SNIPS.filter(s => s.label.toLowerCase().startsWith(lc));
+}
+
+function showSug(list) {
+  sugBox.innerHTML = '';
+  sugActive = 0;
+  if (!list.length) { sugBox.style.display='none'; return; }
+
+  // vertical position: approx line height * number of lines before cursor
+  const linesAbove = ta.value.slice(0, ta.selectionStart).split('\n').length;
+  sugBox.style.top = (linesAbove * 22 + 8) + 'px';
+
+  list.forEach((s, i) => {
+    const d = document.createElement('div');
+    d.className = 'si' + (i===0?' hi':'');
+    d.innerHTML = `<span class="sl">${s.label}</span><span class="sd">${s.detail}</span>`;
+    d.onmousedown = ev => { ev.preventDefault(); insertSnip(s); };
+    sugBox.appendChild(d);
+  });
+  sugBox.style.display = 'block';
+}
+
+function hideSug() { sugBox.style.display='none'; }
+
+function hilite(i) {
+  sugActive = i;
+  sugBox.querySelectorAll('.si').forEach((el,j) => el.classList.toggle('hi', j===i));
+}
+
+// ── Snippet insertion ─────────────────────────────────────────────────────
+function insertSnip(snip) {
+  const v   = ta.value;
+  const pos = ta.selectionStart;
+  const ls  = v.lastIndexOf('\n', pos-1) + 1;
+  const line = v.slice(ls, pos);
+  const bm  = line.match(/^(\s*-\s+)/);
+  const ins = ls + (bm ? bm[1].length : 0);
+
+  ta.value = v.slice(0, ins) + snip.tpl + v.slice(pos);
+  hideSug();
+  sendChange();
+
+  // Jump to first stop
+  jumpNext(ins);
+}
+
+// ── Tab stop navigation ───────────────────────────────────────────────────
+// Find next ⟨...⟩ at or after `from`, select it, show choices
+function jumpNext(from) {
+  const v = ta.value;
+  const si = v.indexOf(S, from);
+  if (si < 0) { hintEl.textContent=''; choiceEl.textContent=''; return false; }
+  const ei = v.indexOf(E, si+1);
+  if (ei < 0) { hintEl.textContent=''; choiceEl.textContent=''; return false; }
+
+  ta.focus();
+  ta.setSelectionRange(si, ei+1);
+
+  // Show choices hint
+  const inner = v.slice(si+1, ei);
+  const parts = inner.split('|');
+  if (parts.length > 1) {
+    choiceEl.textContent = 'Options: ' + parts.join('  ·  ') + '  (Tab cycles)';
+  } else {
+    choiceEl.textContent = '';
+  }
+
+  // Count remaining stops
+  const remaining = (v.slice(si+1).match(new RegExp(S,'g')) || []).length;
+  hintEl.textContent = remaining > 0
+    ? `Tab → next field  (${remaining} more)`
+    : 'Tab → done';
+  return true;
+}
+
+// ── Key handling ──────────────────────────────────────────────────────────
+ta.addEventListener('keydown', function(e) {
+
+  // ── Suggestion panel navigation
+  if (sugBox.style.display !== 'none') {
+    const rows = sugBox.querySelectorAll('.si');
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      hilite((sugActive+1) % rows.length);
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      hilite((sugActive-1+rows.length) % rows.length);
+      return;
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault();
+      rows[sugActive]?.dispatchEvent(new MouseEvent('mousedown'));
+      return;
+    }
+    if (e.key === 'Escape') { e.preventDefault(); hideSug(); return; }
+  }
+
+  // ── Tab stop handling
+  if (e.key === 'Tab') {
+    const v  = ta.value;
+    const ss = ta.selectionStart;
+    const se = ta.selectionEnd;
+    const sel = v.slice(ss, se);
+
+    // Is a ⟨...⟩ block currently selected?
+    if (sel.startsWith(S) && sel.endsWith(E)) {
+      e.preventDefault();
+      const inner = sel.slice(1, -1);
+      const parts = inner.split('|');
+
+      if (parts.length > 1) {
+        // Choice stop: cycle on Tab, advance on second Tab at same pos
+        const cur = parts[0];
+        const next = [...parts.slice(1), cur].join('|');
+        const newMarker = S + next + E;
+        ta.value = v.slice(0, ss) + newMarker + v.slice(se);
+        ta.setSelectionRange(ss, ss + newMarker.length);
+        sendChange();
+
+        // Show updated choices
+        const newParts = next.split('|');
+        choiceEl.textContent = 'Options: ' + newParts.join('  ·  ') + '  (Tab cycles · Enter confirms)';
+        return;
+      }
+
+      // Plain text stop: strip markers and advance to next
+      ta.value = v.slice(0, ss) + inner + v.slice(se);
+      jumpNext(ss + inner.length);
+      sendChange();
+      return;
+    }
+
+    // Not on a stop but there are stops ahead → jump to next
+    if (v.includes(S)) {
+      e.preventDefault();
+      jumpNext(ss);
+      return;
+    }
+
+    // No stops → normal Tab (insert 2 spaces)
+    e.preventDefault();
+    const bef = v.slice(0, ss), aft = v.slice(se);
+    ta.value = bef + '  ' + aft;
+    ta.selectionStart = ta.selectionEnd = ss + 2;
+    sendChange();
+    return;
+  }
+
+  // ── Enter while on a choice stop → confirm and advance
+  if (e.key === 'Enter') {
+    const v = ta.value, ss = ta.selectionStart, se = ta.selectionEnd;
+    const sel = v.slice(ss, se);
+    if (sel.startsWith(S) && sel.endsWith(E)) {
+      const inner = sel.slice(1, -1);
+      const parts = inner.split('|');
+      if (parts.length > 1) {
+        // Confirm first (current) choice, strip markers
+        e.preventDefault();
+        const confirmed = parts[0];
+        ta.value = v.slice(0, ss) + confirmed + v.slice(se);
+        jumpNext(ss + confirmed.length);
+        sendChange();
+        return;
+      }
+    }
+  }
+
+});
+
+// ── Input: autocomplete + send ────────────────────────────────────────────
+ta.addEventListener('input', function() {
+  // Only show autocomplete when no stop markers are present in the current line
+  const v   = ta.value;
+  const pos = ta.selectionStart;
+  const ls  = v.lastIndexOf('\n', pos-1) + 1;
+  const le  = v.indexOf('\n', pos);
+  const line = v.slice(ls, le < 0 ? v.length : le);
+
+  if (!line.includes(S)) {
+    const pfx = linePrefix();
+    const m   = matching(pfx);
+    if (m.length) showSug(m);
+    else hideSug();
+  }
+
+  // Clear choice hint when typing freely
+  const ss = ta.selectionStart, se = ta.selectionEnd;
+  const sel = v.slice(ss, se);
+  if (!(sel.startsWith(S) && sel.endsWith(E))) {
+    choiceEl.textContent = '';
+    hintEl.textContent = v.includes(S) ? 'Tab → next field' : '';
+  }
+
+  sendChange();
+});
+
+// Ctrl+Space → show all snippets
+ta.addEventListener('keydown', function(e) {
+  if (e.ctrlKey && e.code === 'Space') {
+    e.preventDefault();
+    showSug(SNIPS);
+  }
+});
+
+ta.addEventListener('blur', () => setTimeout(hideSug, 150));
+
+// ── Streamlit send (debounced) ────────────────────────────────────────────
+let dbt = null;
+function sendChange() {
+  // Strip any remaining ⟨⟩ markers before sending to Python
+  clearTimeout(dbt);
+  dbt = setTimeout(() => {
+    const clean = ta.value
+      .replace(new RegExp(S + '([^' + E + '|]*)(?:\\|[^' + E + ']*)?' + E, 'g'), '$1');
+    emit(clean);
+  }, 350);
+}
+
+// ── Receive from Streamlit ────────────────────────────────────────────────
+let inited = false;
+window.addEventListener('message', function(e) {
+  if (!e.data || e.data.type !== 'streamlit:render') return;
+  if (!inited) {
+    inited = true;
+    ta.value = e.data.args?.value || '';
+  }
+  const h = e.data.args?.height || 440;
+  ta.style.minHeight = h + 'px';
+  height(h + 66);
+});
+</script>
+</body>
+</html>

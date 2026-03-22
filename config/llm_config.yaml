@@ -1,0 +1,6 @@
+provider: ollama          # switch to 'anthropic' or 'openai' for production
+model: llama3.1:8b        # 24/24 smoke test; alt: qwen2.5:7b (22/24), qwen3:8b (not recommended)
+temperature: 0.0          # deterministic output
+max_retries: 3
+timeout_s: 60
+no_think: false           # set true + model: qwen3:8b to disable thinking tokens (not recommended — worse results)

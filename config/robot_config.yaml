@@ -1,0 +1,20 @@
+robot:
+  joint_count: 6
+  joint_names: [J1, J2, J3, J4, J5, J6]
+  # Per-joint limits in radians
+  joint_limits_rad:
+    min: [-3.14159, -2.09440, -2.79253, -3.14159, -1.91986, -3.14159]
+    max: [ 3.14159,  2.09440,  2.79253,  3.14159,  1.91986,  3.14159]
+
+workspace:
+  x_min: -0.85   # metres
+  x_max:  0.85
+  y_min: -0.85
+  y_max:  0.85
+  z_min:  0.0
+  z_max:  1.2
+
+limits:
+  tip_velocity_max:    2.0    # m/s
+  joint_velocity_max:  6.28   # rad/s
+  max_nesting_depth:   3

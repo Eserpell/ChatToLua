@@ -1,0 +1,143 @@
+[
+  {
+    "id": "cart_001", "category": "cartesian_position",
+    "input": "Move to x=0.3m y=0.1m z=0.5m",
+    "expected_commands": [{"command_type":"cartesian_position","x":0.3,"y":0.1,"z":0.5,"roll":0.0,"pitch":0.0,"yaw":0.0}]
+  },
+  {
+    "id": "cart_002", "category": "cartesian_position",
+    "input": "Move the arm to x=0.3m, y=0.1m, z=0.5m, pitch down 90 degrees",
+    "expected_commands": [{"command_type":"cartesian_position","x":0.3,"y":0.1,"z":0.5,"roll":0.0,"pitch":-1.5708,"yaw":0.0}]
+  },
+  {
+    "id": "cart_003", "category": "cartesian_position",
+    "input": "Go to position x=0.5m y=-0.2m z=0.8m",
+    "expected_commands": [{"command_type":"cartesian_position","x":0.5,"y":-0.2,"z":0.8,"roll":0.0,"pitch":0.0,"yaw":0.0}]
+  },
+  {
+    "id": "joint_001", "category": "joint_position",
+    "input": "Set joints to 0, 0, 0, 0, 0, 0 degrees",
+    "expected_commands": [{"command_type":"joint_position","joints":[0.0,0.0,0.0,0.0,0.0,0.0]}]
+  },
+  {
+    "id": "joint_002", "category": "joint_position",
+    "input": "Set joints to 0, 45, -90, 0, 45, 0 degrees",
+    "expected_commands": [{"command_type":"joint_position","joints":[0.0,0.7854,-1.5708,0.0,0.7854,0.0]}]
+  },
+  {
+    "id": "joint_003", "category": "joint_position",
+    "input": "Move all joints to 0 radians",
+    "expected_commands": [{"command_type":"joint_position","joints":[0.0,0.0,0.0,0.0,0.0,0.0]}]
+  },
+  {
+    "id": "tip_001", "category": "tip_rate_limit",
+    "input": "Set the tip speed limit to 0.1 metres per second",
+    "expected_commands": [{"command_type":"tip_rate_limit","velocity":0.1}]
+  },
+  {
+    "id": "tip_002", "category": "tip_rate_limit",
+    "input": "Limit TCP velocity to 10 cm/s",
+    "expected_commands": [{"command_type":"tip_rate_limit","velocity":0.1}]
+  },
+  {
+    "id": "tip_003", "category": "tip_rate_limit",
+    "input": "Set tip rate to 0.5 m/s",
+    "expected_commands": [{"command_type":"tip_rate_limit","velocity":0.5}]
+  },
+  {
+    "id": "jrate_001", "category": "joint_rate_limit",
+    "input": "Limit all joints to 30 degrees per second",
+    "expected_commands": [{"command_type":"joint_rate_limit","velocity":0.5236,"joint_index":null}]
+  },
+  {
+    "id": "jrate_002", "category": "joint_rate_limit",
+    "input": "Set joint 3 speed limit to 0.5 rad/s",
+    "expected_commands": [{"command_type":"joint_rate_limit","velocity":0.5,"joint_index":2}]
+  },
+  {
+    "id": "jrate_003", "category": "joint_rate_limit",
+    "input": "Limit joint speed to 1.0 rad/s",
+    "expected_commands": [{"command_type":"joint_rate_limit","velocity":1.0,"joint_index":null}]
+  },
+  {
+    "id": "grip_001", "category": "gripper",
+    "input": "Open the gripper",
+    "expected_commands": [{"command_type":"gripper","state":"open"}]
+  },
+  {
+    "id": "grip_002", "category": "gripper",
+    "input": "Close the gripper",
+    "expected_commands": [{"command_type":"gripper","state":"close"}]
+  },
+  {
+    "id": "grip_003", "category": "gripper",
+    "input": "Close it",
+    "expected_commands": [{"command_type":"gripper","state":"close"}]
+  },
+  {
+    "id": "repeat_001", "category": "repeat",
+    "input": "Repeat 3 times: open the gripper then close the gripper",
+    "expected_commands": [{"command_type":"repeat","iterations":3,"body":[
+      {"command_type":"gripper","state":"open"},
+      {"command_type":"gripper","state":"close"}
+    ]}]
+  },
+  {
+    "id": "repeat_002", "category": "repeat",
+    "input": "Do 5 times: close the gripper",
+    "expected_commands": [{"command_type":"repeat","iterations":5,"body":[
+      {"command_type":"gripper","state":"close"}
+    ]}]
+  },
+  {
+    "id": "while_001", "category": "while",
+    "input": "While gripper_force is less than 10.0, close the gripper",
+    "expected_commands": [{"command_type":"while","condition":{"variable":"gripper_force","operator":"<","threshold":10.0,"negated":false},"body":[
+      {"command_type":"gripper","state":"close"}
+    ]}]
+  },
+  {
+    "id": "while_002", "category": "while",
+    "input": "While gripper_force < 20.0: close the gripper",
+    "expected_commands": [{"command_type":"while","condition":{"variable":"gripper_force","operator":"<","threshold":20.0,"negated":false},"body":[
+      {"command_type":"gripper","state":"close"}
+    ]}]
+  },
+  {
+    "id": "until_001", "category": "until",
+    "input": "Close the gripper until gripper_force exceeds 15.0",
+    "expected_commands": [{"command_type":"until","condition":{"variable":"gripper_force","operator":">","threshold":15.0,"negated":false},"body":[
+      {"command_type":"gripper","state":"close"}
+    ]}]
+  },
+  {
+    "id": "until_002", "category": "until",
+    "input": "Open the gripper until gripper_force equals 0.0",
+    "expected_commands": [{"command_type":"until","condition":{"variable":"gripper_force","operator":"==","threshold":0.0,"negated":false},"body":[
+      {"command_type":"gripper","state":"open"}
+    ]}]
+  },
+  {
+    "id": "if_001", "category": "if",
+    "input": "If gripper_force < 10.0, close the gripper",
+    "expected_commands": [{"command_type":"if","condition":{"variable":"gripper_force","operator":"<","threshold":10.0,"negated":false},"then_body":[
+      {"command_type":"gripper","state":"close"}
+    ],"else_body":[]}]
+  },
+  {
+    "id": "if_002", "category": "if",
+    "input": "If gripper_force < 20.0 close the gripper else open it",
+    "expected_commands": [{"command_type":"if","condition":{"variable":"gripper_force","operator":"<","threshold":20.0,"negated":false},"then_body":[
+      {"command_type":"gripper","state":"close"}
+    ],"else_body":[
+      {"command_type":"gripper","state":"open"}
+    ]}]
+  },
+  {
+    "id": "if_003", "category": "if",
+    "input": "If NOT joint_angle[0] == 1.5708, move joint 1 to 90 degrees",
+    "expected_commands": [{"command_type":"if","condition":{"variable":"joint_angle[0]","operator":"==","threshold":1.5708,"negated":true},"then_body":[
+      {"command_type":"joint_position","joints":[1.5708,0.0,0.0,0.0,0.0,0.0]}
+    ],"else_body":[]}]
+  }
+]
