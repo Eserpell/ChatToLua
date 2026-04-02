@@ -91,9 +91,10 @@ def _seed_call_script() -> None:
     """
     seq = CommandSequence(
         commands=[
-            MoveIncrementallyCommand(dx=0.05),
-            GripperCommand(state="close"),
+            MoveIncrementallyCommand(command_type="move_incrementally", dx=0.05),
+            GripperCommand(command_type="gripper", state="close"),
             WaitUntilCommand(
+                command_type="wait_until",
                 condition=ConditionExpression(
                     variable="gripper_force",
                     operator=">",

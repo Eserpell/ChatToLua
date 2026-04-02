@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from extraction.llm_extractor import LLMExtractor
 from normaliser.text_normaliser import normalise
+from sandbox.lua_sandbox import run as sandbox_run
+from verification.self_verifier import SelfVerifier
 from scripts.script_library import ScriptLibrary
 from serialisation.lua_serialiser import LuaSerialiser
 from validation.validator import Validator
@@ -257,7 +259,7 @@ with st.sidebar:
     st.markdown('<p style="color:#00e5ff;font-weight:700;font-size:1rem;letter-spacing:.06em;text-transform:uppercase;margin-bottom:4px">Settings</p>', unsafe_allow_html=True)
     model = st.selectbox(
         "Ollama model",
-        ["qwen2.5:7b", "qwen3:8b", "llama3.1:8b", "llama3.2:latest"],
+        ["llama3.1:8b", "qwen2.5:3b", "qwen2.5:7b", "qwen3:8b", "llama3.2:latest"],
         index=0,
     )
     st.caption("Make sure Ollama is running locally on port 11434.")
@@ -391,6 +393,162 @@ if "chat_history" not in st.session_state:
     st.session_state.chat_history = get_history_store().load_all()
     # Each entry: {"timestamp": str, "input": str, "command_count": int,
     #              "latency": float, "result": dict}
+if "sandbox_result" not in st.session_state:
+    st.session_state.sandbox_result = None
+if "sandbox_lua_hash" not in st.session_state:
+    st.session_state.sandbox_lua_hash = None
+if "confidence_approved_hash" not in st.session_state:
+    st.session_state.confidence_approved_hash = None
+if "self_verify_result" not in st.session_state:
+    st.session_state.self_verify_result = None
+if "self_verify_hash" not in st.session_state:
+    st.session_state.self_verify_hash = None
+
+# ---------------------------------------------------------------------------
+# Sandbox console renderer
+# ---------------------------------------------------------------------------
+
+def _render_sandbox(sb) -> None:
+    """Render a SandboxResult as a styled console panel."""
+
+    # ── Status badge ──────────────────────────────────────────────────
+    if sb.limit_reached:
+        badge_color = "#f59e0b"
+        badge_text  = "⚠ LOOP LIMIT"
+        badge_note  = f"Execution stopped after {sb.total_call_count:,} calls — infinite loop in while/until."
+    elif sb.success:
+        badge_color = "#22c55e"
+        badge_text  = "✓ PASS"
+        badge_note  = ""
+    else:
+        badge_color = "#ef4444"
+        badge_text  = "✗ FAIL"
+        badge_note  = ""
+
+    meta = f"{sb.total_call_count} call{'s' if sb.total_call_count != 1 else ''} · {sb.duration_ms:.1f} ms"
+
+    st.markdown(
+        f'<div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">'
+        f'<span style="background:{badge_color}22;border:1px solid {badge_color};'
+        f'color:{badge_color};border-radius:4px;padding:2px 10px;'
+        f'font-family:monospace;font-size:.8rem;font-weight:700;letter-spacing:.05em">'
+        f'{badge_text}</span>'
+        f'<span style="color:#64748b;font-size:.78rem;font-family:monospace">{meta}</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    if badge_note:
+        st.markdown(
+            f'<p style="color:#f59e0b;font-size:.8rem;margin:0 0 6px">{badge_note}</p>',
+            unsafe_allow_html=True,
+        )
+
+    # ── Error message ─────────────────────────────────────────────────
+    if sb.error:
+        st.markdown(
+            f'<div style="background:#1a0505;border:1px solid #7f1d1d;border-radius:4px;'
+            f'padding:10px 14px;font-family:monospace;font-size:.82rem;color:#fca5a5;'
+            f'margin-bottom:8px">'
+            f'<span style="color:#ef4444;font-weight:700">ERROR: </span>{sb.error}'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+    # ── Call log ──────────────────────────────────────────────────────
+    if not sb.calls:
+        st.markdown(
+            '<p style="color:#64748b;font-size:.8rem;font-family:monospace;margin:0">'
+            '(no robot API calls made)</p>',
+            unsafe_allow_html=True,
+        )
+        return
+
+    # Color map by method category
+    def _call_color(method: str) -> str:
+        if method.startswith("<script>"):
+            return "#f59e0b"      # amber — saved script call
+        if method in ("move_to_pose", "move_joints", "move_incrementally"):
+            return "#a78bfa"      # purple — motion
+        if method == "gripper":
+            return "#00e5ff"      # cyan — gripper
+        if "rate_limit" in method:
+            return "#60a5fa"      # blue — rate limits
+        if method in ("end_step", "get_state", "get_gripper_force", "get_gripper_state"):
+            return "#334155"      # very dim — boring boilerplate
+        if method == "standby":
+            return "#475569"      # dim grey
+        return "#94a3b8"          # default muted
+
+    # Collapse consecutive monitoring pairs (end_step + get_state) into a single dim line
+    lines_html: list[str] = []
+    i = 0
+    calls = sb.calls
+    while i < len(calls):
+        c = calls[i]
+        # Detect monitoring triple: end_step followed by get_state
+        if (c.method == "end_step"
+                and i + 1 < len(calls)
+                and calls[i + 1].method in ("get_state", "get_gripper_force", "get_gripper_state")):
+            # Count how many consecutive pairs follow
+            count = 0
+            j = i
+            while (j < len(calls) and calls[j].method == "end_step"
+                   and j + 1 < len(calls)
+                   and calls[j + 1].method in ("get_state", "get_gripper_force", "get_gripper_state")):
+                count += 1
+                j += 2
+            suffix = f" ×{count}" if count > 1 else ""
+            lines_html.append(
+                f'<div style="color:#1e3a4a;padding:1px 0">'
+                f'↺ [monitoring{suffix}]</div>'
+            )
+            i = j
+            continue
+
+        color = _call_color(c.method)
+        # Split method from args for two-tone display
+        if c.method.startswith("<script>"):
+            name_part = c.method.replace("<script> ", "")
+            prefix = '<span style="color:#64748b;font-size:.75rem">[script] </span>'
+        else:
+            name_part = f"robot.{c.method}"
+            prefix = ""
+
+        args_html = (
+            f'<span style="color:#475569">({c.args_str})</span>'
+            if c.args_str else
+            f'<span style="color:#475569">()</span>'
+        )
+        lines_html.append(
+            f'<div style="padding:1px 0">'
+            f'{prefix}'
+            f'<span style="color:{color}">{name_part}</span>'
+            f'{args_html}'
+            f'</div>'
+        )
+        i += 1
+
+    console_inner = "\n".join(lines_html)
+    st.markdown(
+        f'<div style="background:#060610;border:1px solid #1c1c2e;border-radius:6px;'
+        f'padding:12px 16px;font-family:\'Courier New\',monospace;font-size:.82rem;'
+        f'max-height:380px;overflow-y:auto;line-height:1.6">'
+        f'{console_inner}'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    # Summary below the console
+    user_calls = sb.user_calls
+    if user_calls:
+        st.markdown(
+            f'<p style="color:#475569;font-size:.75rem;margin:4px 0 0;font-family:monospace">'
+            f'{len(user_calls)} robot action{"s" if len(user_calls) != 1 else ""} · '
+            f'{sb.total_call_count - len(user_calls)} infrastructure calls collapsed</p>',
+            unsafe_allow_html=True,
+        )
+
 
 # ---------------------------------------------------------------------------
 # Layout
@@ -459,6 +617,13 @@ with col_out:
             "val_result": validator.validate(seq),
             "input":      user_input,
         }
+        # Clear sandbox result, confidence approval, and self-verify — new run invalidates all
+        st.session_state.sandbox_result = None
+        st.session_state.sandbox_lua_hash = None
+        st.session_state.confidence_approved_hash = None
+        st.session_state.self_verify_result = None
+        st.session_state.self_verify_hash = None
+
         # Reset inferred parameters for the new result
         inferred = get_script_library().infer_parameters(seq)
         st.session_state.script_params = [
@@ -507,12 +672,84 @@ with col_out:
             if not val_result.issues:
                 st.success("Validation passed.")
 
+            # ── Confidence review gate ─────────────────────────────────
+            _threshold = get_validator().cfg.confidence_threshold
+            _lua_hash  = hash(lua)
+            _needs_approval = seq.confidence < _threshold
+            _is_approved    = st.session_state.confidence_approved_hash == _lua_hash
+
+            if _needs_approval and not _is_approved:
+                st.warning(
+                    f"**Operator approval required** — LLM confidence is "
+                    f"**{seq.confidence:.0%}**, below the {_threshold:.0%} threshold. "
+                    f"Review the extracted commands above, then self-check or approve."
+                )
+                if st.button("Approve and show Lua", type="primary", use_container_width=True):
+                    st.session_state.confidence_approved_hash = _lua_hash
+                    st.rerun()
+                # Stop here — do not render Lua or sandbox until approved
+                st.stop()
+            # ── End gate ──────────────────────────────────────────────
+
             st.subheader("Lua output")
             st.code(lua, language="lua")
             st.caption(
                 f"Confidence: {seq.confidence:.2f}  |  "
                 f"Commands: {len(seq.commands)}  |  Model: {model}"
             )
+
+            # ── Self-check ────────────────────────────────────────────
+            sv = st.session_state.self_verify_result
+            sv_hash = st.session_state.self_verify_hash
+            if sv_hash != _lua_hash:
+                sv = None
+
+            if sv is not None:
+                _verdict_colours = {
+                    "ok":           "green",
+                    "uncertain":    "orange",
+                    "likely_wrong": "red",
+                }
+                _colour = _verdict_colours[sv.verdict]
+                st.markdown(
+                    f"**Self-check:** "
+                    f"<span style='color:{_colour};font-weight:bold'>"
+                    f"{sv.verdict_label}</span> "
+                    f"<span style='color:#64748b;font-size:0.85em'>"
+                    f"({sv.latency_ms:.0f} ms)</span>",
+                    unsafe_allow_html=True,
+                )
+                if sv.error:
+                    st.caption(f"Warning: {sv.error}")
+                if sv.concerns:
+                    for concern in sv.concerns:
+                        st.markdown(f"- {concern}")
+                else:
+                    st.markdown("_No concerns found._")
+
+            if st.button("Run Self-Check", use_container_width=True):
+                with st.spinner("Running self-verification..."):
+                    sv_result = SelfVerifier().verify(user_input, seq)
+                st.session_state.self_verify_result = sv_result
+                st.session_state.self_verify_hash   = _lua_hash
+                st.rerun()
+
+            # ── Sandbox ───────────────────────────────────────────────
+            if st.button("Run Sandbox", use_container_width=True):
+                with st.spinner("Executing Lua in sandbox..."):
+                    sb = sandbox_run(lua)
+                st.session_state.sandbox_result  = sb
+                st.session_state.sandbox_lua_hash = hash(lua)
+
+            # Clear sandbox output if the Lua has changed (shouldn't happen mid-session,
+            # but guard against stale state from reloaded history entries)
+            if st.session_state.sandbox_lua_hash != hash(lua):
+                st.session_state.sandbox_result  = None
+                st.session_state.sandbox_lua_hash = None
+
+            sb = st.session_state.sandbox_result
+            if sb is not None:
+                _render_sandbox(sb)
 
             btn_append, btn_clear = st.columns([2, 1])
             with btn_append:

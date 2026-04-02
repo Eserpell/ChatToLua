@@ -53,6 +53,7 @@ class RobotLimits:
     tip_velocity_max: float
     joint_velocity_max: float
     max_nesting_depth: int
+    confidence_threshold: float = 0.80
 
 
 def load_config(path: Path = _DEFAULT_CONFIG_PATH) -> RobotLimits:
@@ -71,6 +72,7 @@ def load_config(path: Path = _DEFAULT_CONFIG_PATH) -> RobotLimits:
         tip_velocity_max=lim["tip_velocity_max"],
         joint_velocity_max=lim["joint_velocity_max"],
         max_nesting_depth=lim["max_nesting_depth"],
+        confidence_threshold=lim.get("confidence_threshold", 0.80),
     )
 
 
@@ -163,6 +165,13 @@ class Validator:
                 issues.append(ValidationIssue(
                     path=f"{path}.iterations",
                     message=f"iterations must be ≥ 1, got {cmd.iterations}",
+                ))
+            if cmd.iterations >= 9999:
+                issues.append(ValidationIssue(
+                    path=f"{path}.iterations",
+                    message=f"iterations={cmd.iterations} looks like an infinite-loop sentinel — use command_type='while' with an appropriate condition instead",
+                    suggestion="Replace repeat(N≥9999) with a while command",
+                    is_unit_warning=True,
                 ))
             for i, child in enumerate(cmd.body):
                 self._validate_command(child, f"{path}.body[{i}]", depth + 1, issues)

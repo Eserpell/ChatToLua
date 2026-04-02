@@ -1,5 +1,5 @@
 -- ChatToLua script: smoke_grasp
--- Defined: 2026-03-21T21:08:45
+-- Defined: 2026-03-28T10:38:41
 -- Parameters: gripper_force (default: 10.0)
 
 function smoke_grasp(params)

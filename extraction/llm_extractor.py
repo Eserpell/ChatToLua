@@ -13,6 +13,7 @@ Provider is configured via config/llm_config.yaml:
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,23 @@ import yaml
 from openai import OpenAI
 from pydantic import ValidationError
 
-from extraction.prompts import ENUMERATION_PROMPT, SYSTEM_PROMPT
+from extraction.prompts import (
+    ENUMERATION_PROMPT,
+    SYSTEM_PROMPT,
+    VALID_TAGS,
+    build_system_prompt,
+)
+
+
+def _parse_tags(enumeration: str) -> frozenset[str]:
+    """Extract the set of valid command-type tags from a Pass 1 enumeration."""
+    found = re.findall(r"\[(\w+)\]", enumeration)
+    return frozenset(found) & VALID_TAGS
+
+
+def _strip_tags(enumeration: str) -> str:
+    """Remove [tag] prefixes from a tagged enumeration before sending to Pass 2."""
+    return re.sub(r"\[(\w+)\]\s*", "", enumeration)
 from positions.position_registry import PositionRegistry
 from schema.commands import CommandSequence
 from scripts.script_library import ScriptLibrary
@@ -96,9 +113,9 @@ class LLMExtractor:
                 "Use 'ollama', 'openai', or 'anthropic'."
             )
 
-    def _build_system_prompt(self) -> str:
-        """Return SYSTEM_PROMPT with saved scripts and named positions appended."""
-        parts = [SYSTEM_PROMPT]
+    def _build_system_prompt(self, tags: frozenset[str] | None = None) -> str:
+        """Return the Pass 2 system prompt with scripts, positions, and relevant examples."""
+        parts = [build_system_prompt(tags)]
         scripts_section = self._script_library.signatures_for_prompt()
         if scripts_section:
             parts.append(scripts_section)
@@ -197,11 +214,13 @@ class LLMExtractor:
             ],
         )
         command_list = enum_resp.choices[0].message.content.strip()
+        tags = _parse_tags(command_list)
+        clean_list = _strip_tags(command_list)
 
         # ── Pass 2: convert list → JSON ──────────────────────────────
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._build_system_prompt()},
-            {"role": "user",   "content": command_list},
+            {"role": "system", "content": self._build_system_prompt(tags or None)},
+            {"role": "user",   "content": clean_list},
         ]
         last_exc: Exception | None = None
 
@@ -262,6 +281,8 @@ class LLMExtractor:
             ],
         )
         command_list = enum_resp.choices[0].message.content.strip()
+        tags = _parse_tags(command_list)
+        clean_list = _strip_tags(command_list)
 
         # Pass 2: convert list → schema-enforced JSON
         result = self._instructor_client.chat.completions.create(
@@ -270,8 +291,8 @@ class LLMExtractor:
             max_retries=self._max_retries,
             temperature=self._temperature,
             messages=[
-                {"role": "system", "content": self._build_system_prompt()},
-                {"role": "user",   "content": command_list},
+                {"role": "system", "content": self._build_system_prompt(tags or None)},
+                {"role": "user",   "content": clean_list},
             ],
         )
         return result, time.perf_counter() - t0, command_list

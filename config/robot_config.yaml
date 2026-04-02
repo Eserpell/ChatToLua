@@ -18,3 +18,4 @@ limits:
   tip_velocity_max:    2.0    # m/s
   joint_velocity_max:  6.28   # rad/s
   max_nesting_depth:   3
+  confidence_threshold: 0.80  # LLM confidence below this requires operator approval before Lua is shown

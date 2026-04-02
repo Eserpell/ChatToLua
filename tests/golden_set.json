@@ -139,5 +139,30 @@
     "expected_commands": [{"command_type":"if","condition":{"variable":"joint_angle[0]","operator":"==","threshold":1.5708,"negated":true},"then_body":[
       {"command_type":"joint_position","joints":[1.5708,0.0,0.0,0.0,0.0,0.0]}
     ],"else_body":[]}]
+  },
+  {
+    "id": "jrate_004", "category": "joint_rate_limit",
+    "input": "Set all joint speeds to 0.5 rad/s",
+    "expected_commands": [{"command_type":"joint_rate_limit","velocity":0.5,"joint_index":null}]
+  },
+  {
+    "id": "repeat_003", "category": "repeat",
+    "input": "Repeat 5 times: move to x=0.3m y=0.0m z=0.5m, close the gripper, open the gripper, move to x=0.0m y=0.0m z=0.3m",
+    "expected_commands": [{"command_type":"repeat","iterations":5,"body":[
+      {"command_type":"cartesian_position","x":0.3,"y":0.0,"z":0.5,"roll":0.0,"pitch":0.0,"yaw":0.0},
+      {"command_type":"gripper","state":"close"},
+      {"command_type":"gripper","state":"open"},
+      {"command_type":"cartesian_position","x":0.0,"y":0.0,"z":0.3,"roll":0.0,"pitch":0.0,"yaw":0.0}
+    ]}]
+  },
+  {
+    "id": "joint_004", "category": "joint_position",
+    "input": "Set joints to 0, 0, 0, 0, 0, 0 rad",
+    "expected_commands": [{"command_type":"joint_position","joints":[0.0,0.0,0.0,0.0,0.0,0.0]}]
+  },
+  {
+    "id": "call_004", "category": "call_script",
+    "input": "run pick_and_place",
+    "expected_commands": [{"command_type":"call_script","script_name":"pick_and_place","parameters":{}}]
   }
 ]
